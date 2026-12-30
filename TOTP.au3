@@ -5,18 +5,21 @@
 
 ; #INDEX# ===================================================================
 ; Title .........: TOTP
-; UDF Version ...: 5.0
+; UDF Version ...: 6.0
 ; AutoIt Version : 3.3.18.0
 ; Language ......: English
 ; Description ...: Time-based one-time passwords (RFC 6238 / RFC 4226):
 ;                  secret generation, code generation and verification,
-;                  and otpauth:// provisioning URIs.
+;                  otpauth:// provisioning URIs (build and parse).
 ; Author(s) .....: Numeric1
 ; Dll(s) ........: Advapi32.dll (through Crypt.au3)
 ; Remarks .......: Typical workflow:
 ;                    1. _TOTP_GenerateSecret()         once per account
 ;                    2. _TOTP_CreateProvisioningURI()  show it as a local QR code
 ;                    3. _TOTP_Verify()                 check the code typed by the user
+;                  Authenticator workflow:
+;                    1. _TOTP_ParseProvisioningURI()   validate an imported URI
+;                    2. _TOTP_Generate()               produce the current code
 ;                  Security notes:
 ;                    - Store secrets encrypted, never log them or the URI.
 ;                    - Verifiers must reject an already used time step and
@@ -26,10 +29,15 @@
 
 ; #CURRENT# ==================================================================
 ; _TOTP_CreateProvisioningURI
+; _TOTP_Equals
+; _TOTP_FormatCode
 ; _TOTP_Generate
 ; _TOTP_GenerateSecret
 ; _TOTP_GetRemainingSeconds
+; _TOTP_ParseProvisioningURI
 ; _TOTP_SelfTest
+; _TOTP_URIDecode
+; _TOTP_URIEncode
 ; _TOTP_Verify
 ; ============================================================================
 
@@ -39,7 +47,6 @@
 ; _TOTP_GetAlgorithmID
 ; _TOTP_GetUnixTime
 ; _TOTP_HMAC
-; _TOTP_URIEncode
 ; ============================================================================
 
 ; #CONSTANTS# ================================================================
@@ -221,8 +228,8 @@ Func _TOTP_Verify($sSecret, $sCode, $iWindow = 1, $iDigits = 6, $iPeriod = 30, _
         $sExpected = _TOTP_Generate($sSecret, $iDigits, $iPeriod, Int($iTime, 2), $sAlgorithm)
         If @error Then Return SetError(@error, @extended, False)
 
-        ; Keep the most recent match.
-        If $sExpected == $sCode Then $iMatch = Int($iTime / $iPeriod, 2)
+        ; Keep the most recent match; compare in constant time.
+        If _TOTP_Equals($sExpected, $sCode) Then $iMatch = Int($iTime / $iPeriod, 2)
 
     Next
 
@@ -260,6 +267,81 @@ Func _TOTP_GetRemainingSeconds($iPeriod = 30, $iUnixTime = Default)
     Return SetError(0, 0, Int($iPeriod - Mod($iUnixTime, $iPeriod)))
 
 EndFunc   ;==>_TOTP_GetRemainingSeconds
+
+
+; #FUNCTION# =================================================================
+; Name ..........: _TOTP_Equals
+; Description ...: Compares two strings without short-circuiting on the first
+;                  differing character. The number of loop iterations depends
+;                  only on the input lengths, never on their content.
+; Syntax ........: _TOTP_Equals($sFirst, $sSecond)
+; Parameters ....: $sFirst  - First string.
+;                  $sSecond - Second string.
+; Return values .: True if both strings are identical, False otherwise.
+; Author ........: Numeric1
+; Remarks .......: Used to compare OTP codes, hashes and keys. AutoIt strings
+;                  are immutable and interpreted, so this reduces but does not
+;                  completely eliminate timing side channels.
+; ===========================================================================
+
+Func _TOTP_Equals($sFirst, $sSecond)
+
+    If Not IsString($sFirst) Or Not IsString($sSecond) Then Return False
+
+    Local $iLenFirst = StringLen($sFirst)
+    Local $iLenSecond = StringLen($sSecond)
+    Local $iLenMax = $iLenFirst
+    If $iLenSecond > $iLenMax Then $iLenMax = $iLenSecond
+
+    ; Length mismatch is accumulated like a content mismatch.
+    Local $iDiff = BitXOR($iLenFirst, $iLenSecond)
+    Local $iCharFirst = 0, $iCharSecond = 0
+
+    For $i = 1 To $iLenMax
+        $iCharFirst = ($i <= $iLenFirst) ? Asc(StringMid($sFirst, $i, 1)) : 0
+        $iCharSecond = ($i <= $iLenSecond) ? Asc(StringMid($sSecond, $i, 1)) : 0
+        $iDiff = BitOR($iDiff, BitXOR($iCharFirst, $iCharSecond))
+    Next
+
+    Return $iDiff = 0
+
+EndFunc   ;==>_TOTP_Equals
+
+
+; #FUNCTION# =================================================================
+; Name ..........: _TOTP_FormatCode
+; Description ...: Formats an OTP code into groups for display only.
+; Syntax ........: _TOTP_FormatCode($sCode[, $iGroup = 3])
+; Parameters ....: $sCode  - Digit-only OTP string.
+;                  $iGroup - Group size in characters (1-8). Default 3.
+; Return values .: Success - Formatted string, for example "123 456".
+;                  Failure - Empty string and @error set.
+; Author ........: Numeric1
+; Remarks .......: Never send the formatted form to _TOTP_Verify(); only the
+;                  original digit string is a valid code.
+; Example .......: _TOTP_FormatCode("123456")      -> "123 456"
+;                  _TOTP_FormatCode("12345678", 4) -> "1234 5678"
+; ===========================================================================
+
+Func _TOTP_FormatCode($sCode, $iGroup = 3)
+
+    If Not IsString($sCode) Or $sCode = "" Or Not StringIsDigit($sCode) Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 0, "")
+
+    If Not IsInt($iGroup) Or $iGroup < 1 Or $iGroup > 8 Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 1, "")
+
+    Local $sResult = ""
+    Local $iLen = StringLen($sCode)
+
+    For $i = 1 To $iLen Step $iGroup
+        If $sResult <> "" Then $sResult &= " "
+        $sResult &= StringMid($sCode, $i, $iGroup)
+    Next
+
+    Return SetError(0, 0, $sResult)
+
+EndFunc   ;==>_TOTP_FormatCode
 
 
 ; #FUNCTION# =================================================================
@@ -638,6 +720,141 @@ EndFunc   ;==>_TOTP_CreateProvisioningURI
 
 
 ; #FUNCTION# =================================================================
+; Name ..........: _TOTP_ParseProvisioningURI
+; Description ...: Parses an otpauth://totp/ provisioning URI and validates
+;                  every field (Google Authenticator "Key Uri Format").
+; Syntax ........: _TOTP_ParseProvisioningURI($sURI)
+; Parameters ....: $sURI - Provisioning URI string.
+; Return values .: Success - 0-based array with 8 elements:
+;                    [0] type      - "totp"
+;                    [1] label     - decoded label, e.g. "ACME:alice"
+;                    [2] issuer    - issuer parameter or label prefix
+;                    [3] account   - account part of the label
+;                    [4] secret    - normalized Base32 secret (no separators)
+;                    [5] digits    - 6-8
+;                    [6] period    - seconds (1-86400)
+;                    [7] algorithm - "SHA1", "SHA256" or "SHA512"
+;                  Failure - 0 and @error set:
+;                    $TOTP_ERROR_INVALID_PARAMETER - @extended = reason:
+;                       1 = not a string or empty
+;                       2 = not a valid otpauth URI
+;                       3 = unsupported type (only "totp" is accepted)
+;                       6 = invalid digits or period
+;                    $TOTP_ERROR_INVALID_SECRET    - missing or malformed secret
+;                    $TOTP_ERROR_INVALID_ALGORITHM - unsupported algorithm
+; Author ........: Numeric1
+; Remarks .......: Unknown query parameters are ignored. Percent-encoding is
+;                  decoded in labels and query values. Parameter names are
+;                  case-insensitive; when a parameter is repeated, the last
+;                  occurrence wins.
+; ===========================================================================
+
+Func _TOTP_ParseProvisioningURI($sURI)
+
+    If Not IsString($sURI) Or StringStripWS($sURI, 3) = "" Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 1, 0)
+
+    Local $aMatch = StringRegExp(StringStripWS($sURI, 3), _
+            "^(?i)otpauth://([^/]+)/([^?]*)\?(.*)\z", 1)
+    If @error Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, 0)
+
+    Local $sType = StringLower($aMatch[0])
+    If $sType <> "totp" Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 3, 0)
+
+    ; Decode the label ("issuer:account" or "account").
+    Local $sLabel = _TOTP_URIDecode($aMatch[1])
+    If @error Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, 0)
+
+    ; Collect query parameters.
+    Local $sSecret = "", $sIssuerParam = "", $bIssuerParam = False
+    Local $iDigits = 6, $iPeriod = 30, $sAlgorithm = "SHA1"
+    Local $aQuery, $aPair, $sKey, $sValue
+
+    If $aMatch[2] <> "" Then
+
+        $aQuery = StringSplit($aMatch[2], "&", 2)
+
+        For $i = 0 To UBound($aQuery) - 1
+
+            If $aQuery[$i] = "" Then ContinueLoop
+            $aPair = StringSplit($aQuery[$i], "=", 2)
+            If UBound($aPair) < 2 Then ContinueLoop
+
+            $sKey = StringLower(StringStripWS(_TOTP_URIDecode($aPair[0]), 3))
+            $sValue = _TOTP_URIDecode($aPair[1])
+            If @error Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, 0)
+
+            Switch $sKey
+                Case "secret"
+                    $sSecret = $sValue
+                Case "issuer"
+                    $sIssuerParam = $sValue
+                    $bIssuerParam = True
+                Case "digits"
+                    If Not StringRegExp(StringStripWS($sValue, 3), "^\d{1,9}\z") Then _
+                            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 6, 0)
+                    $iDigits = Int(Number(StringStripWS($sValue, 3)))
+                Case "period"
+                    If Not StringRegExp(StringStripWS($sValue, 3), "^\d{1,9}\z") Then _
+                            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 6, 0)
+                    $iPeriod = Int(Number(StringStripWS($sValue, 3)))
+                Case "algorithm"
+                    $sAlgorithm = $sValue
+            EndSwitch
+
+        Next
+
+    EndIf
+
+    ; Validate the configuration before returning it.
+    If $iDigits < 6 Or $iDigits > 8 Or $iPeriod < 1 Or $iPeriod > 86400 Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 6, 0)
+
+    _TOTP_GetAlgorithmID($sAlgorithm)
+    If @error Then Return SetError($TOTP_ERROR_INVALID_ALGORITHM, 0, 0)
+    $sAlgorithm = StringUpper(StringStripWS($sAlgorithm, 3))
+
+    $sSecret = StringUpper($sSecret)
+    $sSecret = StringRegExpReplace($sSecret, "[\s-]", "")
+
+    If $sSecret = "" Then Return SetError($TOTP_ERROR_INVALID_SECRET, 0, 0)
+
+    _TOTP_Base32Decode($sSecret)
+    If @error Then Return SetError($TOTP_ERROR_INVALID_SECRET, @extended, 0)
+    $sSecret = StringRegExpReplace($sSecret, "[\s=-]", "")
+
+    ; Split the label into issuer and account name.
+    Local $sLabelIssuer = "", $sAccount = "", $iColon = StringInStr($sLabel, ":")
+
+    If $iColon Then
+        $sLabelIssuer = StringStripWS(StringLeft($sLabel, $iColon - 1), 3)
+        $sAccount = StringStripWS(StringMid($sLabel, $iColon + 1), 3)
+    Else
+        $sAccount = StringStripWS($sLabel, 3)
+    EndIf
+
+    Local $sIssuer = $sLabelIssuer
+    If $bIssuerParam Then
+        $sIssuer = StringStripWS($sIssuerParam, 3)
+        If $sIssuer = "" Then $sIssuer = $sLabelIssuer
+    EndIf
+
+    Local $aResult[8]
+    $aResult[0] = $sType
+    $aResult[1] = $sLabel
+    $aResult[2] = $sIssuer
+    $aResult[3] = $sAccount
+    $aResult[4] = $sSecret
+    $aResult[5] = $iDigits
+    $aResult[6] = $iPeriod
+    $aResult[7] = $sAlgorithm
+
+    Return SetError(0, 0, $aResult)
+
+EndFunc   ;==>_TOTP_ParseProvisioningURI
+
+
+; #FUNCTION# =================================================================
 ; Name ..........: _TOTP_URIEncode
 ; Description ...: Percent-encodes a string using UTF-8 for URI components.
 ; Syntax ........: _TOTP_URIEncode($sText)
@@ -682,6 +899,53 @@ Func _TOTP_URIEncode($sText)
     Return SetError(0, 0, $sResult)
 
 EndFunc   ;==>_TOTP_URIEncode
+
+
+; #FUNCTION# =================================================================
+; Name ..........: _TOTP_URIDecode
+; Description ...: Decodes percent-encoded UTF-8 text.
+; Syntax ........: _TOTP_URIDecode($sText)
+; Parameters ....: $sText - Text containing %XX escapes.
+; Return values .: Success - Decoded string.
+;                  Failure - Empty string and @error set:
+;                            1 = not a string, 2 = malformed escape
+;                            (@extended = position of the "%").
+; Author ........: Numeric1
+; Remarks .......: Follows RFC 3986: "+" is kept as a literal plus sign,
+;                  a space is encoded as "%20".
+; ===========================================================================
+
+Func _TOTP_URIDecode($sText)
+
+    If Not IsString($sText) Then Return SetError(1, 0, "")
+
+    Local $iLen = StringLen($sText), $i = 1, $sChar, $sPair, $sHex = ""
+
+    While $i <= $iLen
+
+        $sChar = StringMid($sText, $i, 1)
+
+        If $sChar = "%" Then
+
+            $sPair = StringMid($sText, $i + 1, 2)
+            If Not StringRegExp($sPair, "^[0-9A-Fa-f]{2}\z") Then Return SetError(2, $i, "")
+            $sHex &= $sPair
+            $i += 3
+
+        Else
+
+            $sHex &= Hex(StringToBinary($sChar, 4))
+            $i += 1
+
+        EndIf
+
+    WEnd
+
+    If $sHex = "" Then Return SetError(0, 0, "")
+
+    Return SetError(0, 0, BinaryToString(Binary("0x" & $sHex), 4))
+
+EndFunc   ;==>_TOTP_URIDecode
 
 
 ; #FUNCTION# =================================================================
@@ -853,6 +1117,94 @@ Func _TOTP_SelfTest()
     If _TOTP_GetRemainingSeconds(30, 59) <> 1 Or _TOTP_GetRemainingSeconds(30, 60) <> 30 Then
         $iFailed += 1
         ConsoleWrite("FAIL remaining seconds" & @CRLF)
+    EndIf
+
+    ; Constant-time comparison.
+    If Not _TOTP_Equals("123456", "123456") Or _TOTP_Equals("123456", "123457") Or _
+            _TOTP_Equals("123456", "12345") Or _TOTP_Equals(123456, "123456") Then
+        $iFailed += 1
+        ConsoleWrite("FAIL constant-time equality" & @CRLF)
+    EndIf
+
+    ; Display formatting.
+    If Not (_TOTP_FormatCode("123456") == "123 456") Or _
+            Not (_TOTP_FormatCode("12345678", 4) == "1234 5678") Then
+        $iFailed += 1
+        ConsoleWrite("FAIL code formatting" & @CRLF)
+    EndIf
+
+    _TOTP_FormatCode("12a456")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Then
+        $iFailed += 1
+        ConsoleWrite("FAIL formatting accepted a non-digit code" & @CRLF)
+    EndIf
+
+    ; Percent-decoding (UTF-8 aware) and malformed escapes.
+    If Not (_TOTP_URIDecode("a%20b%2Fc%2Bd") == "a b/c+d") Or _
+            Not (_TOTP_URIDecode("Jos%C3%A9") == "Jos" & ChrW(233)) Or _
+            Not (_TOTP_URIDecode("plain") == "plain") Then
+        $iFailed += 1
+        ConsoleWrite("FAIL URI decoding" & @CRLF)
+    EndIf
+
+    _TOTP_URIDecode("bad%ZZ")
+    If @error = 0 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL malformed URI escape was accepted" & @CRLF)
+    EndIf
+
+    ; Round trip: a URI built above must parse back to the same configuration.
+    Local $aParsed = _TOTP_ParseProvisioningURI($sURI)
+    If @error Or UBound($aParsed) <> 8 Or $aParsed[0] <> "totp" Or _
+            $aParsed[2] <> "issuer" Or $aParsed[3] <> "user" Or _
+            $aParsed[4] <> $aSecret[0] Or $aParsed[5] <> 6 Or $aParsed[6] <> 30 Or _
+            $aParsed[7] <> "SHA256" Then
+        $iFailed += 1
+        ConsoleWrite("FAIL provisioning URI round trip" & @CRLF)
+    EndIf
+
+    ; Percent-encoded label and query parameters, unknown parameter ignored.
+    $aParsed = _TOTP_ParseProvisioningURI("otpauth://totp/ACME%20Co%3Ajo%40example.com" & _
+            "?secret=gezd%20gnbv-gy3t%20qojq&digits=%36&period=60&algorithm=sha512" & _
+            "&issuer=ACME%20Co&edge=ignored")
+    If @error Or UBound($aParsed) <> 8 Or $aParsed[1] <> "ACME Co:jo@example.com" Or _
+            $aParsed[2] <> "ACME Co" Or $aParsed[3] <> "jo@example.com" Or _
+            $aParsed[4] <> "GEZDGNBVGY3TQOJQ" Or $aParsed[5] <> 6 Or $aParsed[6] <> 60 Or _
+            $aParsed[7] <> "SHA512" Then
+        $iFailed += 1
+        ConsoleWrite("FAIL percent-encoded URI parsing" & @CRLF)
+    EndIf
+
+    ; Issuer taken from the label prefix when the issuer parameter is absent.
+    $aParsed = _TOTP_ParseProvisioningURI("otpauth://totp/Bank%3Aalice?secret=GEZDGNBVGY3TQOJQ")
+    If @error Or $aParsed[2] <> "Bank" Or $aParsed[3] <> "alice" Then
+        $iFailed += 1
+        ConsoleWrite("FAIL label prefix issuer" & @CRLF)
+    EndIf
+
+    ; Malformed URI configurations must be rejected with the right error.
+    _TOTP_ParseProvisioningURI("otpauth://totp/alice?digits=6")
+    If @error <> $TOTP_ERROR_INVALID_SECRET Then
+        $iFailed += 1
+        ConsoleWrite("FAIL URI without secret was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_ParseProvisioningURI("otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 3 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL non-TOTP URI was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_ParseProvisioningURI("otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&digits=5")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 6 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL URI with 5 digits was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_ParseProvisioningURI("otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&algorithm=MD5")
+    If @error <> $TOTP_ERROR_INVALID_ALGORITHM Then
+        $iFailed += 1
+        ConsoleWrite("FAIL URI with MD5 was accepted" & @CRLF)
     EndIf
 
     ; The system clock path must work.
