@@ -34,8 +34,8 @@ from any folder.
 ; 20 random bytes encoded as 32 Base32 characters (default).
 Local $sSecret = _TOTP_GenerateSecret()
 
-; Any byte count can be requested (for example 10 bytes for 16 Base32 chars).
-Local $sShortSecret = _TOTP_GenerateSecret(10)
+; Any byte count from 16 to 64 can be requested.
+Local $sShortSecret = _TOTP_GenerateSecret(16)
 ```
 
 Always create a new secret per account. The generated secret has full entropy;
@@ -59,7 +59,9 @@ Parameters:
 - Period: 1 to 86400 seconds; 30 seconds is standard.
 - Algorithms: `SHA1`, `SHA256`, `SHA512`.
 - `$iUnixTime` defaults to `Default` (current UTC time). Pass an explicit
-  Unix timestamp for deterministic tests.
+  Unix timestamp for deterministic tests. Explicit timestamps must be
+  integers from 0 to `9007199254740991` (`2^53 - 1`) so AutoIt can divide
+  them exactly.
 - Verification window: number of adjacent time steps accepted around the
   current step. Use 1 for normal clock skew; larger windows increase replay
   exposure.
@@ -110,6 +112,9 @@ inside a query value is preserved because only the first `=` separates the
 parameter name from its value. `_TOTP_FormatCode` formats a code for display
 only (for example `123 456`). `_TOTP_Equals` performs a constant-time string
 comparison for codes and hashes.
+
+The label must be either `account` or `issuer:account`. Both label parts
+must be non-empty, and only one `:` separator is accepted.
 
 ### Core error handling
 

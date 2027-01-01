@@ -64,6 +64,7 @@
 
 Global Const $TOTP_VERSION = "7.0.0"
 Global Const $TOTP_MAX_COUNTER = 9223372036854775807
+Global Const $__TOTP_MAX_EXACT_UNIX_TIME = 9007199254740991
 
 Global Const $TOTP_ALGORITHM_SHA1 = "SHA1"
 Global Const $TOTP_ALGORITHM_SHA256 = "SHA256"
@@ -86,7 +87,8 @@ Global Const $TOTP_ERROR_INTERNAL = 7
 ; Parameters ....: $sSecret    - Base32-encoded shared secret.
 ;                  $iDigits    - Number of output digits (6-8).
 ;                  $iPeriod    - Time step in seconds.
-;                  $iUnixTime  - Unix timestamp or Default for current UTC.
+;                  $iUnixTime  - Unix timestamp (0 to 9007199254740991) or
+;                                Default for current UTC.
 ;                  $sAlgorithm - SHA1, SHA256 or SHA512.
 ; Return values .: Success - Zero-padded OTP string.
 ;                  Failure - Empty string and @error set.
@@ -112,7 +114,7 @@ Func _TOTP_Generate($sSecret, $iDigits = 6, $iPeriod = 30, $iUnixTime = Default,
     If IsKeyword($iUnixTime) = 1 Then
         $iUnixTime = __TOTP_GetUnixTime()
         If @error Then Return SetError($TOTP_ERROR_INVALID_TIME, @error, "")
-    ElseIf Not IsInt($iUnixTime) Or $iUnixTime < 0 Then
+    ElseIf Not __TOTP_IsUnixTime($iUnixTime) Then
         Return SetError($TOTP_ERROR_INVALID_TIME, 0, "")
     EndIf
 
@@ -215,7 +217,8 @@ EndFunc   ;==>_TOTP_GenerateSecret
 ;                  $iWindow    - Accepted steps before and after (0-10).
 ;                  $iDigits    - Number of digits (6-8).
 ;                  $iPeriod    - Time step in seconds.
-;                  $iUnixTime  - Unix timestamp or Default for current UTC.
+;                  $iUnixTime  - Unix timestamp (0 to 9007199254740991) or
+;                                Default for current UTC.
 ;                  $sAlgorithm - SHA1, SHA256 or SHA512.
 ; Return values .: Match    - True, @extended = matched time step.
 ;                  No match - False, @error = 0.
@@ -244,7 +247,7 @@ Func _TOTP_Verify($sSecret, $sCode, $iWindow = 1, $iDigits = 6, $iPeriod = 30, _
     If IsKeyword($iUnixTime) = 1 Then
         $iUnixTime = __TOTP_GetUnixTime()
         If @error Then Return SetError($TOTP_ERROR_INVALID_TIME, @error, False)
-    ElseIf Not IsInt($iUnixTime) Or $iUnixTime < 0 Then
+    ElseIf Not __TOTP_IsUnixTime($iUnixTime) Then
         Return SetError($TOTP_ERROR_INVALID_TIME, 0, False)
     EndIf
 
@@ -336,7 +339,8 @@ EndFunc   ;==>_TOTP_VerifyHOTP
 ; Syntax ........: _TOTP_GetRemainingSeconds([$iPeriod = 30],
 ;                  [$iUnixTime = Default])
 ; Parameters ....: $iPeriod   - Time step in seconds.
-;                  $iUnixTime - Unix timestamp or Default for current UTC.
+;                  $iUnixTime - Unix timestamp (0 to 9007199254740991) or
+;                               Default for current UTC.
 ; Return values .: Success - Value from 1 to $iPeriod.
 ;                  Failure - 0 and @error set.
 ; Author ........: Numeric1
@@ -350,7 +354,7 @@ Func _TOTP_GetRemainingSeconds($iPeriod = 30, $iUnixTime = Default)
     If IsKeyword($iUnixTime) = 1 Then
         $iUnixTime = __TOTP_GetUnixTime()
         If @error Then Return SetError($TOTP_ERROR_INVALID_TIME, @error, 0)
-    ElseIf Not IsInt($iUnixTime) Or $iUnixTime < 0 Then
+    ElseIf Not __TOTP_IsUnixTime($iUnixTime) Then
         Return SetError($TOTP_ERROR_INVALID_TIME, 0, 0)
     EndIf
 
@@ -500,6 +504,26 @@ EndFunc   ;==>__TOTP_IsCounter
 
 
 ; #FUNCTION# =================================================================
+; Name ..........: __TOTP_IsUnixTime
+; Description ...: Validates a Unix timestamp that can be divided exactly by
+;                  an integer period in AutoIt's numeric representation.
+; Syntax ........: __TOTP_IsUnixTime($iUnixTime)
+; Parameters ....: $iUnixTime - Value to validate.
+; Return values .: True for a non-negative integer up to 2^53 - 1.
+; Author ........: Numeric1
+; Remarks .......: Above 2^53 - 1, AutoIt's double-precision division cannot
+;                  represent every integer timestamp exactly.
+; ===========================================================================
+
+Func __TOTP_IsUnixTime($iUnixTime)
+
+    Return IsInt($iUnixTime) And $iUnixTime >= 0 And _
+            $iUnixTime <= $__TOTP_MAX_EXACT_UNIX_TIME
+
+EndFunc   ;==>__TOTP_IsUnixTime
+
+
+; #FUNCTION# =================================================================
 ; Name ..........: __TOTP_ParseCounter
 ; Description ...: Parses a decimal HOTP counter from URI text.
 ; Syntax ........: __TOTP_ParseCounter($sValue, ByRef $iCounter)
@@ -555,7 +579,9 @@ Func __TOTP_GetUnixTime()
 
     Local $iTimestamp = _DateDiff("s", "1970/01/01 00:00:00", $sUTC)
 
-    If @error Or $iTimestamp < 0 Then Return SetError(2, 0, 0)
+    If @error Or $iTimestamp < 0 Or _
+            $iTimestamp > $__TOTP_MAX_EXACT_UNIX_TIME Then _
+            Return SetError(2, 0, 0)
 
     Return SetError(0, 0, $iTimestamp)
 
@@ -1022,6 +1048,8 @@ EndFunc   ;==>_TOTP_CreateProvisioningURI
 ;                  case-insensitive; when a parameter is repeated, the last
 ;                  occurrence wins. A query value may contain "="; only the
 ;                  first "=" separates the parameter name from its value.
+;                  A label must be "account" or "issuer:account"; both parts
+;                  must be non-empty and only one ":" separator is accepted.
 ; ===========================================================================
 
 Func _TOTP_ParseProvisioningURI($sURI)
@@ -1040,6 +1068,16 @@ Func _TOTP_ParseProvisioningURI($sURI)
     ; Decode the label ("issuer:account" or "account").
     Local $sLabel = _TOTP_URIDecode($aMatch[1])
     If @error Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, 0)
+
+    Local $iColon = StringInStr($sLabel, ":")
+    Local $iSecondColon = 0
+    If $iColon Then $iSecondColon = StringInStr($sLabel, ":", 1, 1, $iColon + 1)
+
+    If $iSecondColon Or _
+            ($iColon And (StringStripWS(StringLeft($sLabel, $iColon - 1), 3) = "" Or _
+            StringStripWS(StringMid($sLabel, $iColon + 1), 3) = "")) Or _
+            (Not $iColon And StringStripWS($sLabel, 3) = "") Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, 0)
 
     ; Collect query parameters.
     Local $sSecret = "", $sIssuerParam = "", $bIssuerParam = False
@@ -1123,7 +1161,7 @@ Func _TOTP_ParseProvisioningURI($sURI)
     $sSecret = StringRegExpReplace($sSecret, "[\s=-]", "")
 
     ; Split the label into issuer and account name.
-    Local $sLabelIssuer = "", $sAccount = "", $iColon = StringInStr($sLabel, ":")
+    Local $sLabelIssuer = "", $sAccount = ""
 
     If $iColon Then
         $sLabelIssuer = StringStripWS(StringLeft($sLabel, $iColon - 1), 3)
@@ -1640,6 +1678,45 @@ Func _TOTP_SelfTest()
     If @error Then
         $iFailed += 1
         ConsoleWrite("FAIL generation with current time" & @CRLF)
+    EndIf
+
+    ; Timestamp precision: values above 2^53 - 1 are rejected because
+    ; AutoIt's division cannot represent every integer exactly.
+    _TOTP_Generate($aSecret[0], 6, 30, 9007199254740992)
+    If @error <> $TOTP_ERROR_INVALID_TIME Then
+        $iFailed += 1
+        ConsoleWrite("FAIL imprecise Unix timestamp was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_Verify($aSecret[0], "123456", 0, 6, 30, 9007199254740992)
+    If @error <> $TOTP_ERROR_INVALID_TIME Then
+        $iFailed += 1
+        ConsoleWrite("FAIL verification accepted an imprecise Unix timestamp" & @CRLF)
+    EndIf
+
+    _TOTP_GetRemainingSeconds(30, 9007199254740992)
+    If @error <> $TOTP_ERROR_INVALID_TIME Then
+        $iFailed += 1
+        ConsoleWrite("FAIL remaining seconds accepted an imprecise Unix timestamp" & @CRLF)
+    EndIf
+
+    ; Malformed labels must not be accepted by the URI parser.
+    _TOTP_ParseProvisioningURI("otpauth://totp/:alice?secret=GEZDGNBVGY3TQOJQ")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 2 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL URI with an empty label issuer was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_ParseProvisioningURI("otpauth://totp/issuer:?secret=GEZDGNBVGY3TQOJQ")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 2 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL URI with an empty label account was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_ParseProvisioningURI("otpauth://totp/issuer:alice:extra?secret=GEZDGNBVGY3TQOJQ")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 2 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL URI with multiple label separators was accepted" & @CRLF)
     EndIf
 
     If $iFailed Then Return SetError(1, $iFailed, False)
