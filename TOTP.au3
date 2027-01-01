@@ -5,12 +5,13 @@
 
 ; #INDEX# ===================================================================
 ; Title .........: TOTP
-; UDF Version ...: 6.0
+; UDF Version ...: 7.0
 ; AutoIt Version : 3.3.18.0
 ; Language ......: English
-; Description ...: Time-based one-time passwords (RFC 6238 / RFC 4226):
-;                  secret generation, code generation and verification,
-;                  otpauth:// provisioning URIs (build and parse).
+; Description ...: Time-based and HMAC-based one-time passwords
+;                  (RFC 6238 / RFC 4226): secret generation, TOTP/HOTP
+;                  generation and verification, otpauth:// provisioning
+;                  URIs (build and parse).
 ; Author(s) .....: Numeric1
 ; Dll(s) ........: Advapi32.dll (through Crypt.au3)
 ; Remarks .......: Typical workflow:
@@ -20,18 +21,24 @@
 ;                  Authenticator workflow:
 ;                    1. _TOTP_ParseProvisioningURI()   validate an imported URI
 ;                    2. _TOTP_Generate()               produce the current code
+;                  HOTP workflow:
+;                    1. _TOTP_CreateHOTPProvisioningURI() share secret and counter
+;                    2. _TOTP_GenerateHOTP()              produce the counter code
+;                    3. _TOTP_VerifyHOTP()                check and advance counter
 ;                  Security notes:
 ;                    - Store secrets encrypted, never log them or the URI.
-;                    - Verifiers must reject an already used time step and
-;                      limit the number of failed attempts.
-;                    - The system clock must be accurate.
+;                    - Verifiers must reject an already used time step or HOTP
+;                      counter and limit the number of failed attempts.
+;                    - The system clock must be accurate for TOTP.
 ; ===========================================================================
 
 ; #CURRENT# ==================================================================
+; _TOTP_CreateHOTPProvisioningURI
 ; _TOTP_CreateProvisioningURI
 ; _TOTP_Equals
 ; _TOTP_FormatCode
 ; _TOTP_Generate
+; _TOTP_GenerateHOTP
 ; _TOTP_GenerateSecret
 ; _TOTP_GetRemainingSeconds
 ; _TOTP_ParseProvisioningURI
@@ -39,17 +46,24 @@
 ; _TOTP_URIDecode
 ; _TOTP_URIEncode
 ; _TOTP_Verify
+; _TOTP_VerifyHOTP
 ; ============================================================================
 
 ; #HELPERS# (used internally) ================================================
-; _TOTP_Base32Decode
-; _TOTP_Base32Encode
-; _TOTP_GetAlgorithmID
-; _TOTP_GetUnixTime
-; _TOTP_HMAC
+; __TOTP_Base32Decode
+; __TOTP_Base32Encode
+; __TOTP_GenerateFromCounter
+; __TOTP_GetAlgorithmID
+; __TOTP_GetUnixTime
+; __TOTP_HMAC
+; __TOTP_IsCounter
+; __TOTP_ParseCounter
 ; ============================================================================
 
 ; #CONSTANTS# ================================================================
+
+Global Const $TOTP_VERSION = "7.0.0"
+Global Const $TOTP_MAX_COUNTER = 9223372036854775807
 
 Global Const $TOTP_ALGORITHM_SHA1 = "SHA1"
 Global Const $TOTP_ALGORITHM_SHA256 = "SHA256"
@@ -96,51 +110,67 @@ Func _TOTP_Generate($sSecret, $iDigits = 6, $iPeriod = 30, $iUnixTime = Default,
     ; IsKeyword() returns 1 for Default. Comparing with "<> Default" is unsafe
     ; because the valid timestamp 0 could be mistaken for it.
     If IsKeyword($iUnixTime) = 1 Then
-        $iUnixTime = _TOTP_GetUnixTime()
+        $iUnixTime = __TOTP_GetUnixTime()
         If @error Then Return SetError($TOTP_ERROR_INVALID_TIME, @error, "")
     ElseIf Not IsInt($iUnixTime) Or $iUnixTime < 0 Then
         Return SetError($TOTP_ERROR_INVALID_TIME, 0, "")
     EndIf
 
-    Local $iAlgID = _TOTP_GetAlgorithmID($sAlgorithm)
+    Local $iAlgID = __TOTP_GetAlgorithmID($sAlgorithm)
     If @error Then Return SetError($TOTP_ERROR_INVALID_ALGORITHM, 0, "")
 
     ; Decode the shared secret.
-    Local $bKey = _TOTP_Base32Decode($sSecret)
+    Local $bKey = __TOTP_Base32Decode($sSecret)
     If @error Then Return SetError($TOTP_ERROR_INVALID_SECRET, @extended, "")
 
-    ; Calculate the moving factor.
+    ; Calculate the moving factor for RFC 6238.
     Local $iCounter = Int($iUnixTime / $iPeriod, 2)
 
-    ; Encode the counter as an unsigned 64-bit big-endian value.
-    Local $bCounter = Binary("0x" & Hex($iCounter, 16))
-
-    ; Calculate HMAC.
-    Local $bHash = _TOTP_HMAC($bKey, $bCounter, $iAlgID)
-    If @error Then Return SetError(@error, @extended, "")
-
-    ; Perform RFC 4226 dynamic truncation.
-    Local $iHashLength = BinaryLen($bHash)
-    If $iHashLength < 20 Then Return SetError($TOTP_ERROR_INTERNAL, 0, "")
-
-    Local $iOffset = BitAND(Number(BinaryMid($bHash, $iHashLength, 1)), 0x0F) + 1
-
-    If $iOffset + 3 > $iHashLength Then _
-            Return SetError($TOTP_ERROR_INTERNAL, 0, "")
-
-    Local $iBinaryCode = BitOR( _
-            BitShift(BitAND(Number(BinaryMid($bHash, $iOffset, 1)), 0x7F), -24), _
-            BitShift(Number(BinaryMid($bHash, $iOffset + 1, 1)), -16), _
-            BitShift(Number(BinaryMid($bHash, $iOffset + 2, 1)), -8), _
-            Number(BinaryMid($bHash, $iOffset + 3, 1)))
-
-    ; Generate the requested decimal OTP.
-    Local $iModulus = 10 ^ $iDigits
-    Local $iOTP = Mod($iBinaryCode, $iModulus)
-
-    Return SetError(0, 0, StringFormat("%0" & $iDigits & "d", $iOTP))
+    Return __TOTP_GenerateFromCounter($bKey, $iCounter, $iDigits, $iAlgID)
 
 EndFunc   ;==>_TOTP_Generate
+
+
+; #FUNCTION# =================================================================
+; Name ..........: _TOTP_GenerateHOTP
+; Description ...: Generates an HMAC-based one-time password (RFC 4226).
+; Syntax ........: _TOTP_GenerateHOTP($sSecret, $iCounter, [$iDigits = 6],
+;                  [$sAlgorithm = "SHA1"])
+; Parameters ....: $sSecret    - Base32-encoded shared secret.
+;                  $iCounter   - Moving factor (0 to $TOTP_MAX_COUNTER).
+;                  $iDigits    - Number of output digits (6-8).
+;                  $sAlgorithm - SHA1, SHA256 or SHA512.
+; Return values .: Success - Zero-padded OTP string.
+;                  Failure - Empty string and @error set:
+;                    $TOTP_ERROR_INVALID_SECRET
+;                    $TOTP_ERROR_INVALID_PARAMETER (@extended 1 = digits,
+;                                                  2 = counter)
+;                    $TOTP_ERROR_INVALID_ALGORITHM
+; Author ........: Numeric1
+; Remarks .......: The counter is not modified or stored by this function.
+;                  Callers must persist the next counter themselves.
+; ===========================================================================
+
+Func _TOTP_GenerateHOTP($sSecret, $iCounter, $iDigits = 6, $sAlgorithm = "SHA1")
+
+    If Not IsString($sSecret) Or $sSecret = "" Then _
+            Return SetError($TOTP_ERROR_INVALID_SECRET, 0, "")
+
+    If Not IsInt($iDigits) Or $iDigits < 6 Or $iDigits > 8 Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 1, "")
+
+    If Not __TOTP_IsCounter($iCounter) Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, "")
+
+    Local $iAlgID = __TOTP_GetAlgorithmID($sAlgorithm)
+    If @error Then Return SetError($TOTP_ERROR_INVALID_ALGORITHM, 0, "")
+
+    Local $bKey = __TOTP_Base32Decode($sSecret)
+    If @error Then Return SetError($TOTP_ERROR_INVALID_SECRET, @extended, "")
+
+    Return __TOTP_GenerateFromCounter($bKey, $iCounter, $iDigits, $iAlgID)
+
+EndFunc   ;==>_TOTP_GenerateHOTP
 
 
 ; #FUNCTION# =================================================================
@@ -166,7 +196,7 @@ Func _TOTP_GenerateSecret($iBytes = 20)
     If Not _Crypt_GenRandom($tRandom, $iBytes) Then _
             Return SetError($TOTP_ERROR_INTERNAL, @error, "")
 
-    Local $sSecret = _TOTP_Base32Encode(DllStructGetData($tRandom, 1))
+    Local $sSecret = __TOTP_Base32Encode(DllStructGetData($tRandom, 1))
     If @error Then Return SetError($TOTP_ERROR_INTERNAL, @error, "")
 
     Return SetError(0, 0, $sSecret)
@@ -212,7 +242,7 @@ Func _TOTP_Verify($sSecret, $sCode, $iWindow = 1, $iDigits = 6, $iPeriod = 30, _
             Return SetError($TOTP_ERROR_INVALID_PARAMETER, 4, False)
 
     If IsKeyword($iUnixTime) = 1 Then
-        $iUnixTime = _TOTP_GetUnixTime()
+        $iUnixTime = __TOTP_GetUnixTime()
         If @error Then Return SetError($TOTP_ERROR_INVALID_TIME, @error, False)
     ElseIf Not IsInt($iUnixTime) Or $iUnixTime < 0 Then
         Return SetError($TOTP_ERROR_INVALID_TIME, 0, False)
@@ -241,6 +271,66 @@ EndFunc   ;==>_TOTP_Verify
 
 
 ; #FUNCTION# =================================================================
+; Name ..........: _TOTP_VerifyHOTP
+; Description ...: Checks a code against an HOTP counter and a forward window.
+; Syntax ........: _TOTP_VerifyHOTP($sSecret, $sCode, $iCounter,
+;                  [$iWindow = 0], [$iDigits = 6], [$sAlgorithm = "SHA1"])
+; Parameters ....: $sSecret    - Base32-encoded shared secret.
+;                  $sCode      - Code typed by the user, as a string.
+;                  $iCounter   - Expected moving factor (0 to $TOTP_MAX_COUNTER).
+;                  $iWindow    - Accepted counters ahead (0-10). Default 0.
+;                  $iDigits    - Number of digits (6-8).
+;                  $sAlgorithm - SHA1, SHA256 or SHA512.
+; Return values .: Match    - True, @extended = matched counter.
+;                  No match - False, @error = 0.
+;                  Failure  - False and @error set:
+;                    $TOTP_ERROR_INVALID_PARAMETER (@extended 1 = digits,
+;                                                  2 = counter, 3 = window,
+;                                                  4 = code)
+;                    other errors from _TOTP_GenerateHOTP
+; Author ........: Numeric1
+; Remarks .......: Counters $iCounter through $iCounter + $iWindow are tried.
+;                  Store (matched counter + 1) and reject any lower counter to
+;                  prevent replay. Never accept the same counter twice.
+; ===========================================================================
+
+Func _TOTP_VerifyHOTP($sSecret, $sCode, $iCounter, $iWindow = 0, $iDigits = 6, $sAlgorithm = "SHA1")
+
+    If Not IsInt($iDigits) Or $iDigits < 6 Or $iDigits > 8 Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 1, False)
+
+    If Not __TOTP_IsCounter($iCounter) Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, False)
+
+    If Not IsInt($iWindow) Or $iWindow < 0 Or $iWindow > 10 Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 3, False)
+
+    If Not IsString($sCode) Or StringLen($sCode) <> $iDigits Or Not StringIsDigit($sCode) Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 4, False)
+
+    Local $sExpected = "", $iMatch = -1, $iCandidate = 0
+
+    For $i = 0 To $iWindow
+
+        If $i > $TOTP_MAX_COUNTER - $iCounter Then ExitLoop
+        $iCandidate = $iCounter + $i
+
+        $sExpected = _TOTP_GenerateHOTP($sSecret, $iCandidate, $iDigits, $sAlgorithm)
+        If @error Then Return SetError(@error, @extended, False)
+
+        ; Keep the highest match; compare in constant time.
+        If _TOTP_Equals($sExpected, $sCode) Then $iMatch = $iCandidate
+
+    Next
+
+    If $iMatch < 0 Then Return SetError(0, 0, False)
+
+    Return SetError(0, $iMatch, True)
+
+EndFunc   ;==>_TOTP_VerifyHOTP
+
+
+; #FUNCTION# =================================================================
 ; Name ..........: _TOTP_GetRemainingSeconds
 ; Description ...: Returns the seconds left before the current code expires.
 ; Syntax ........: _TOTP_GetRemainingSeconds([$iPeriod = 30],
@@ -258,7 +348,7 @@ Func _TOTP_GetRemainingSeconds($iPeriod = 30, $iUnixTime = Default)
             Return SetError($TOTP_ERROR_INVALID_PARAMETER, 1, 0)
 
     If IsKeyword($iUnixTime) = 1 Then
-        $iUnixTime = _TOTP_GetUnixTime()
+        $iUnixTime = __TOTP_GetUnixTime()
         If @error Then Return SetError($TOTP_ERROR_INVALID_TIME, @error, 0)
     ElseIf Not IsInt($iUnixTime) Or $iUnixTime < 0 Then
         Return SetError($TOTP_ERROR_INVALID_TIME, 0, 0)
@@ -345,16 +435,117 @@ EndFunc   ;==>_TOTP_FormatCode
 
 
 ; #FUNCTION# =================================================================
-; Name ..........: _TOTP_GetUnixTime
+; Name ..........: __TOTP_GenerateFromCounter
+; Description ...: Computes an OTP from a validated key, counter and algorithm.
+; Syntax ........: __TOTP_GenerateFromCounter($bKey, $iCounter, $iDigits,
+;                  $iAlgID)
+; Parameters ....: $bKey     - Decoded binary secret.
+;                  $iCounter - Non-negative moving factor.
+;                  $iDigits  - Number of output digits (6-8).
+;                  $iAlgID   - CryptoAPI algorithm identifier.
+; Return values .: Success - Zero-padded OTP string.
+;                  Failure - Empty string and @error set.
+; Author ........: Numeric1
+; Remarks .......: Internal helper shared by _TOTP_Generate and
+;                  _TOTP_GenerateHOTP. Inputs must already be validated.
+; ===========================================================================
+
+Func __TOTP_GenerateFromCounter($bKey, $iCounter, $iDigits, $iAlgID)
+
+    ; Encode the counter as an unsigned 64-bit big-endian value.
+    Local $bCounter = Binary("0x" & Hex($iCounter, 16))
+
+    ; Calculate HMAC.
+    Local $bHash = __TOTP_HMAC($bKey, $bCounter, $iAlgID)
+    If @error Then Return SetError(@error, @extended, "")
+
+    ; Perform RFC 4226 dynamic truncation.
+    Local $iHashLength = BinaryLen($bHash)
+    If $iHashLength < 20 Then Return SetError($TOTP_ERROR_INTERNAL, 0, "")
+
+    Local $iOffset = BitAND(Number(BinaryMid($bHash, $iHashLength, 1)), 0x0F) + 1
+
+    If $iOffset + 3 > $iHashLength Then _
+            Return SetError($TOTP_ERROR_INTERNAL, 0, "")
+
+    Local $iBinaryCode = BitOR( _
+            BitShift(BitAND(Number(BinaryMid($bHash, $iOffset, 1)), 0x7F), -24), _
+            BitShift(Number(BinaryMid($bHash, $iOffset + 1, 1)), -16), _
+            BitShift(Number(BinaryMid($bHash, $iOffset + 2, 1)), -8), _
+            Number(BinaryMid($bHash, $iOffset + 3, 1)))
+
+    ; Generate the requested decimal OTP.
+    Local $iModulus = 10 ^ $iDigits
+    Local $iOTP = Mod($iBinaryCode, $iModulus)
+
+    Return SetError(0, 0, StringFormat("%0" & $iDigits & "d", $iOTP))
+
+EndFunc   ;==>__TOTP_GenerateFromCounter
+
+
+; #FUNCTION# =================================================================
+; Name ..........: __TOTP_IsCounter
+; Description ...: Validates an HOTP moving factor.
+; Syntax ........: __TOTP_IsCounter($iCounter)
+; Parameters ....: $iCounter - Value to validate.
+; Return values .: True if it is an integer from 0 to $TOTP_MAX_COUNTER.
+; Author ........: Numeric1
+; ===========================================================================
+
+Func __TOTP_IsCounter($iCounter)
+
+    Return IsInt($iCounter) And $iCounter >= 0 And $iCounter <= $TOTP_MAX_COUNTER
+
+EndFunc   ;==>__TOTP_IsCounter
+
+
+; #FUNCTION# =================================================================
+; Name ..........: __TOTP_ParseCounter
+; Description ...: Parses a decimal HOTP counter from URI text.
+; Syntax ........: __TOTP_ParseCounter($sValue, ByRef $iCounter)
+; Parameters ....: $sValue   - Text to parse.
+;                  $iCounter - Receives the parsed counter.
+; Return values .: True on success, False for an empty, malformed, negative
+;                  or out-of-range value.
+; Author ........: Numeric1
+; Remarks .......: Leading zeros are accepted. The maximum is
+;                  $TOTP_MAX_COUNTER (9223372036854775807).
+; ===========================================================================
+
+Func __TOTP_ParseCounter($sValue, ByRef $iCounter)
+
+    $iCounter = 0
+
+    Local $sDigits = StringStripWS($sValue, 3)
+    If Not StringRegExp($sDigits, "^\d{1,19}\z") Then Return False
+
+    $sDigits = StringRegExpReplace($sDigits, "^0+", "")
+    If $sDigits = "" Then $sDigits = "0"
+
+    If StringLen($sDigits) > 19 Then Return False
+    If StringLen($sDigits) = 19 And _
+            StringCompare($sDigits, "9223372036854775807", 1) > 0 Then Return False
+
+    Local $vValue = Number($sDigits)
+    If Not IsInt($vValue) Or $vValue < 0 Then Return False
+
+    $iCounter = $vValue
+    Return True
+
+EndFunc   ;==>__TOTP_ParseCounter
+
+
+; #FUNCTION# =================================================================
+; Name ..........: __TOTP_GetUnixTime
 ; Description ...: Returns the current Unix timestamp in UTC.
-; Syntax ........: _TOTP_GetUnixTime()
+; Syntax ........: __TOTP_GetUnixTime()
 ; Parameters ....: None.
 ; Return values .: Success - Unix timestamp.
 ;                  Failure - 0 and @error set.
 ; Author ........: Numeric1
 ; ===========================================================================
 
-Func _TOTP_GetUnixTime()
+Func __TOTP_GetUnixTime()
 
     Local $tSystem = _Date_Time_GetSystemTime()
     If @error Then Return SetError(1, 0, 0)
@@ -368,20 +559,20 @@ Func _TOTP_GetUnixTime()
 
     Return SetError(0, 0, $iTimestamp)
 
-EndFunc   ;==>_TOTP_GetUnixTime
+EndFunc   ;==>__TOTP_GetUnixTime
 
 
 ; #FUNCTION# =================================================================
-; Name ..........: _TOTP_Base32Encode
+; Name ..........: __TOTP_Base32Encode
 ; Description ...: Encodes binary data as RFC 4648 Base32 without padding.
-; Syntax ........: _TOTP_Base32Encode($bData)
+; Syntax ........: __TOTP_Base32Encode($bData)
 ; Parameters ....: $bData - Non-empty binary data.
 ; Return values .: Success - Base32 string.
 ;                  Failure - Empty string and @error = 1.
 ; Author ........: Numeric1
 ; ===========================================================================
 
-Func _TOTP_Base32Encode($bData)
+Func __TOTP_Base32Encode($bData)
 
     If Not IsBinary($bData) Or BinaryLen($bData) = 0 Then Return SetError(1, 0, "")
 
@@ -406,13 +597,13 @@ Func _TOTP_Base32Encode($bData)
 
     Return SetError(0, 0, $sResult)
 
-EndFunc   ;==>_TOTP_Base32Encode
+EndFunc   ;==>__TOTP_Base32Encode
 
 
 ; #FUNCTION# =================================================================
-; Name ..........: _TOTP_Base32Decode
+; Name ..........: __TOTP_Base32Decode
 ; Description ...: Decodes an RFC 4648 Base32-encoded string.
-; Syntax ........: _TOTP_Base32Decode($sInput)
+; Syntax ........: __TOTP_Base32Decode($sInput)
 ; Parameters ....: $sInput - Base32 input string.
 ; Return values .: Success - Decoded binary data.
 ;                  Failure - Empty binary, @error = 1 and @extended = reason
@@ -422,7 +613,7 @@ EndFunc   ;==>_TOTP_Base32Encode
 ;                  Non-zero unused trailing bits are rejected.
 ; ===========================================================================
 
-Func _TOTP_Base32Decode($sInput)
+Func __TOTP_Base32Decode($sInput)
 
     If Not IsString($sInput) Or $sInput = "" Then _
             Return SetError(1, 0, Binary(""))
@@ -512,13 +703,13 @@ Func _TOTP_Base32Decode($sInput)
 
     Return SetError(0, 0, Binary("0x" & $sHex))
 
-EndFunc   ;==>_TOTP_Base32Decode
+EndFunc   ;==>__TOTP_Base32Decode
 
 
 ; #FUNCTION# =================================================================
-; Name ..........: _TOTP_HMAC
+; Name ..........: __TOTP_HMAC
 ; Description ...: Calculates HMAC using the selected SHA algorithm.
-; Syntax ........: _TOTP_HMAC($bKey, $bData, $iAlgID)
+; Syntax ........: __TOTP_HMAC($bKey, $bData, $iAlgID)
 ; Parameters ....: $bKey   - Binary HMAC key.
 ;                  $bData  - Binary message.
 ;                  $iAlgID - CryptoAPI algorithm identifier.
@@ -530,7 +721,7 @@ EndFunc   ;==>_TOTP_Base32Decode
 ;                  SHA-512 uses a 128-byte block.
 ; ===========================================================================
 
-Func _TOTP_HMAC($bKey, $bData, $iAlgID)
+Func __TOTP_HMAC($bKey, $bData, $iAlgID)
 
     Local $iBlockSize = 64
 
@@ -608,20 +799,20 @@ Func _TOTP_HMAC($bKey, $bData, $iAlgID)
 
     Return SetError(0, 0, $bResult)
 
-EndFunc   ;==>_TOTP_HMAC
+EndFunc   ;==>__TOTP_HMAC
 
 
 ; #FUNCTION# =================================================================
-; Name ..........: _TOTP_GetAlgorithmID
+; Name ..........: __TOTP_GetAlgorithmID
 ; Description ...: Resolves a supported SHA algorithm identifier.
-; Syntax ........: _TOTP_GetAlgorithmID($sAlgorithm)
+; Syntax ........: __TOTP_GetAlgorithmID($sAlgorithm)
 ; Parameters ....: $sAlgorithm - SHA1, SHA256 or SHA512.
 ; Return values .: Success - CryptoAPI algorithm identifier.
 ;                  Failure - 0 and @error = 1.
 ; Author ........: Numeric1
 ; ===========================================================================
 
-Func _TOTP_GetAlgorithmID($sAlgorithm)
+Func __TOTP_GetAlgorithmID($sAlgorithm)
 
     If Not IsString($sAlgorithm) Then Return SetError(1, 1, 0)
 
@@ -640,7 +831,87 @@ Func _TOTP_GetAlgorithmID($sAlgorithm)
 
     Return SetError(1, 0, 0)
 
-EndFunc   ;==>_TOTP_GetAlgorithmID
+EndFunc   ;==>__TOTP_GetAlgorithmID
+
+
+; #FUNCTION# =================================================================
+; Name ..........: _TOTP_CreateHOTPProvisioningURI
+; Description ...: Creates an otpauth://hotp/ provisioning URI (Google
+;                  Authenticator "Key Uri Format", not defined by RFC 4226).
+; Syntax ........: _TOTP_CreateHOTPProvisioningURI($sSecret, $sAccountName,
+;                  $sIssuer, $iCounter, [$iDigits = 6],
+;                  [$sAlgorithm = "SHA1"])
+; Parameters ....: $sSecret      - Base32-encoded shared secret.
+;                  $sAccountName - Account name, must not contain ":".
+;                  $sIssuer      - Service or application name, must not contain ":".
+;                  $iCounter     - Initial moving factor (0 to $TOTP_MAX_COUNTER).
+;                  $iDigits      - Number of OTP digits (6-8).
+;                  $sAlgorithm   - SHA1, SHA256 or SHA512.
+; Return values .: Success - Provisioning URI string.
+;                  Failure - Empty string and @error set:
+;                    $TOTP_ERROR_INVALID_SECRET
+;                    $TOTP_ERROR_INVALID_PARAMETER (@extended 1 = account,
+;                                                  2 = issuer, 3 = digits,
+;                                                  5 = counter)
+;                    $TOTP_ERROR_INVALID_ALGORITHM
+; Author ........: Numeric1
+; Remarks .......: The URI contains the secret: treat it as sensitive data.
+;                  The counter in the URI is the first counter to use.
+; ===========================================================================
+
+Func _TOTP_CreateHOTPProvisioningURI($sSecret, $sAccountName, $sIssuer, $iCounter, _
+        $iDigits = 6, $sAlgorithm = "SHA1")
+
+    ; Validate the secret.
+    If Not IsString($sSecret) Or $sSecret = "" Then _
+            Return SetError($TOTP_ERROR_INVALID_SECRET, 0, "")
+
+    ; Validate account and issuer labels.
+    If Not IsString($sAccountName) Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 1, "")
+    If Not IsString($sIssuer) Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, "")
+
+    $sAccountName = StringStripWS($sAccountName, 3)
+    $sIssuer = StringStripWS($sIssuer, 3)
+
+    If $sAccountName = "" Or StringInStr($sAccountName, ":") Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 1, "")
+
+    If $sIssuer = "" Or StringInStr($sIssuer, ":") Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, "")
+
+    ; Validate OTP configuration.
+    If Not IsInt($iDigits) Or $iDigits < 6 Or $iDigits > 8 Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 3, "")
+
+    If Not __TOTP_IsCounter($iCounter) Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 5, "")
+
+    __TOTP_GetAlgorithmID($sAlgorithm)
+    If @error Then Return SetError($TOTP_ERROR_INVALID_ALGORITHM, 0, "")
+
+    ; Validate the Base32 secret before building the URI.
+    __TOTP_Base32Decode($sSecret)
+    If @error Then Return SetError($TOTP_ERROR_INVALID_SECRET, @extended, "")
+
+    ; Remove accepted separators and optional Base32 padding.
+    Local $sNormalizedSecret = StringRegExpReplace(StringUpper($sSecret), "[\s=-]", "")
+
+    Local $sEncodedIssuer = _TOTP_URIEncode($sIssuer)
+    If @error Then Return SetError($TOTP_ERROR_INTERNAL, @error, "")
+    Local $sEncodedAccount = _TOTP_URIEncode($sAccountName)
+    If @error Then Return SetError($TOTP_ERROR_INTERNAL, @error, "")
+
+    Local $sURI = "otpauth://hotp/" & _
+            $sEncodedIssuer & ":" & $sEncodedAccount & _
+            "?secret=" & $sNormalizedSecret & _
+            "&issuer=" & $sEncodedIssuer & _
+            "&algorithm=" & StringUpper(StringStripWS($sAlgorithm, 3)) & _
+            "&digits=" & $iDigits & _
+            "&counter=" & $iCounter
+
+    Return SetError(0, 0, $sURI)
+
+EndFunc   ;==>_TOTP_CreateHOTPProvisioningURI
 
 
 ; #FUNCTION# =================================================================
@@ -691,11 +962,11 @@ Func _TOTP_CreateProvisioningURI($sSecret, $sAccountName, $sIssuer, _
     If Not IsInt($iPeriod) Or $iPeriod < 1 Or $iPeriod > 86400 Then _
             Return SetError($TOTP_ERROR_INVALID_PARAMETER, 4, "")
 
-    _TOTP_GetAlgorithmID($sAlgorithm)
+    __TOTP_GetAlgorithmID($sAlgorithm)
     If @error Then Return SetError($TOTP_ERROR_INVALID_ALGORITHM, 0, "")
 
     ; Validate the Base32 secret before building the URI.
-    _TOTP_Base32Decode($sSecret)
+    __TOTP_Base32Decode($sSecret)
     If @error Then Return SetError($TOTP_ERROR_INVALID_SECRET, @extended, "")
 
     ; Remove accepted separators and optional Base32 padding.
@@ -721,32 +992,36 @@ EndFunc   ;==>_TOTP_CreateProvisioningURI
 
 ; #FUNCTION# =================================================================
 ; Name ..........: _TOTP_ParseProvisioningURI
-; Description ...: Parses an otpauth://totp/ provisioning URI and validates
-;                  every field (Google Authenticator "Key Uri Format").
+; Description ...: Parses an otpauth://totp/ or otpauth://hotp/ provisioning
+;                  URI and validates every field (Google Authenticator
+;                  "Key Uri Format").
 ; Syntax ........: _TOTP_ParseProvisioningURI($sURI)
 ; Parameters ....: $sURI - Provisioning URI string.
-; Return values .: Success - 0-based array with 8 elements:
-;                    [0] type      - "totp"
+; Return values .: Success - 0-based array with 9 elements:
+;                    [0] type      - "totp" or "hotp"
 ;                    [1] label     - decoded label, e.g. "ACME:alice"
 ;                    [2] issuer    - issuer parameter or label prefix
 ;                    [3] account   - account part of the label
 ;                    [4] secret    - normalized Base32 secret (no separators)
 ;                    [5] digits    - 6-8
-;                    [6] period    - seconds (1-86400)
+;                    [6] period    - seconds (1-86400), 0 for HOTP
 ;                    [7] algorithm - "SHA1", "SHA256" or "SHA512"
+;                    [8] counter   - HOTP counter, -1 for TOTP
 ;                  Failure - 0 and @error set:
 ;                    $TOTP_ERROR_INVALID_PARAMETER - @extended = reason:
 ;                       1 = not a string or empty
-;                       2 = not a valid otpauth URI
-;                       3 = unsupported type (only "totp" is accepted)
+;                       2 = not a valid otpauth URI or bad percent escape
+;                       3 = unsupported type (only "totp" and "hotp" accepted)
 ;                       6 = invalid digits or period
+;                       7 = missing or invalid HOTP counter
 ;                    $TOTP_ERROR_INVALID_SECRET    - missing or malformed secret
 ;                    $TOTP_ERROR_INVALID_ALGORITHM - unsupported algorithm
 ; Author ........: Numeric1
 ; Remarks .......: Unknown query parameters are ignored. Percent-encoding is
 ;                  decoded in labels and query values. Parameter names are
 ;                  case-insensitive; when a parameter is repeated, the last
-;                  occurrence wins.
+;                  occurrence wins. A query value may contain "="; only the
+;                  first "=" separates the parameter name from its value.
 ; ===========================================================================
 
 Func _TOTP_ParseProvisioningURI($sURI)
@@ -759,7 +1034,8 @@ Func _TOTP_ParseProvisioningURI($sURI)
     If @error Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, 0)
 
     Local $sType = StringLower($aMatch[0])
-    If $sType <> "totp" Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 3, 0)
+    If $sType <> "totp" And $sType <> "hotp" Then _
+            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 3, 0)
 
     ; Decode the label ("issuer:account" or "account").
     Local $sLabel = _TOTP_URIDecode($aMatch[1])
@@ -768,7 +1044,8 @@ Func _TOTP_ParseProvisioningURI($sURI)
     ; Collect query parameters.
     Local $sSecret = "", $sIssuerParam = "", $bIssuerParam = False
     Local $iDigits = 6, $iPeriod = 30, $sAlgorithm = "SHA1"
-    Local $aQuery, $aPair, $sKey, $sValue
+    Local $iCounter = -1, $bCounterParam = False
+    Local $aQuery, $sKey, $sValue, $sRawKey, $sRawValue, $iSeparator
 
     If $aMatch[2] <> "" Then
 
@@ -777,11 +1054,19 @@ Func _TOTP_ParseProvisioningURI($sURI)
         For $i = 0 To UBound($aQuery) - 1
 
             If $aQuery[$i] = "" Then ContinueLoop
-            $aPair = StringSplit($aQuery[$i], "=", 2)
-            If UBound($aPair) < 2 Then ContinueLoop
 
-            $sKey = StringLower(StringStripWS(_TOTP_URIDecode($aPair[0]), 3))
-            $sValue = _TOTP_URIDecode($aPair[1])
+            ; Split only at the first "=" so values may contain literal "=".
+            $iSeparator = StringInStr($aQuery[$i], "=")
+            If $iSeparator = 0 Then ContinueLoop
+
+            $sRawKey = StringLeft($aQuery[$i], $iSeparator - 1)
+            $sRawValue = StringMid($aQuery[$i], $iSeparator + 1)
+
+            $sKey = _TOTP_URIDecode($sRawKey)
+            If @error Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, 0)
+            $sKey = StringLower(StringStripWS($sKey, 3))
+
+            $sValue = _TOTP_URIDecode($sRawValue)
             If @error Then Return SetError($TOTP_ERROR_INVALID_PARAMETER, 2, 0)
 
             Switch $sKey
@@ -800,6 +1085,10 @@ Func _TOTP_ParseProvisioningURI($sURI)
                     $iPeriod = Int(Number(StringStripWS($sValue, 3)))
                 Case "algorithm"
                     $sAlgorithm = $sValue
+                Case "counter"
+                    If Not __TOTP_ParseCounter($sValue, $iCounter) Then _
+                            Return SetError($TOTP_ERROR_INVALID_PARAMETER, 7, 0)
+                    $bCounterParam = True
             EndSwitch
 
         Next
@@ -807,10 +1096,20 @@ Func _TOTP_ParseProvisioningURI($sURI)
     EndIf
 
     ; Validate the configuration before returning it.
-    If $iDigits < 6 Or $iDigits > 8 Or $iPeriod < 1 Or $iPeriod > 86400 Then _
+    If $iDigits < 6 Or $iDigits > 8 Then _
             Return SetError($TOTP_ERROR_INVALID_PARAMETER, 6, 0)
 
-    _TOTP_GetAlgorithmID($sAlgorithm)
+    If $sType = "totp" Then
+        If $iPeriod < 1 Or $iPeriod > 86400 Then _
+                Return SetError($TOTP_ERROR_INVALID_PARAMETER, 6, 0)
+        $iCounter = -1
+    Else
+        If Not $bCounterParam Then _
+                Return SetError($TOTP_ERROR_INVALID_PARAMETER, 7, 0)
+        $iPeriod = 0
+    EndIf
+
+    __TOTP_GetAlgorithmID($sAlgorithm)
     If @error Then Return SetError($TOTP_ERROR_INVALID_ALGORITHM, 0, 0)
     $sAlgorithm = StringUpper(StringStripWS($sAlgorithm, 3))
 
@@ -819,7 +1118,7 @@ Func _TOTP_ParseProvisioningURI($sURI)
 
     If $sSecret = "" Then Return SetError($TOTP_ERROR_INVALID_SECRET, 0, 0)
 
-    _TOTP_Base32Decode($sSecret)
+    __TOTP_Base32Decode($sSecret)
     If @error Then Return SetError($TOTP_ERROR_INVALID_SECRET, @extended, 0)
     $sSecret = StringRegExpReplace($sSecret, "[\s=-]", "")
 
@@ -839,7 +1138,7 @@ Func _TOTP_ParseProvisioningURI($sURI)
         If $sIssuer = "" Then $sIssuer = $sLabelIssuer
     EndIf
 
-    Local $aResult[8]
+    Local $aResult[9]
     $aResult[0] = $sType
     $aResult[1] = $sLabel
     $aResult[2] = $sIssuer
@@ -848,6 +1147,7 @@ Func _TOTP_ParseProvisioningURI($sURI)
     $aResult[5] = $iDigits
     $aResult[6] = $iPeriod
     $aResult[7] = $sAlgorithm
+    $aResult[8] = $iCounter
 
     Return SetError(0, 0, $aResult)
 
@@ -951,7 +1251,8 @@ EndFunc   ;==>_TOTP_URIDecode
 ; #FUNCTION# =================================================================
 ; Name ..........: _TOTP_SelfTest
 ; Description ...: Tests the UDF, including the RFC 6238 Appendix B vectors,
-;                  RFC 4226 counter 0, RFC 4648 Base32 and long HMAC keys.
+;                  the RFC 4226 HOTP vectors, RFC 4648 Base32, long HMAC
+;                  keys, HOTP/TOTP provisioning URI parsing and edge cases.
 ; Syntax ........: _TOTP_SelfTest()
 ; Parameters ....: None.
 ; Return values .: Success - True.
@@ -981,6 +1282,11 @@ Func _TOTP_SelfTest()
 
     Local $sActual, $iError, $iFailed = 0
 
+    If Not IsString($TOTP_VERSION) Or $TOTP_VERSION = "" Then
+        $iFailed += 1
+        ConsoleWrite("FAIL version constant" & @CRLF)
+    EndIf
+
     For $i = 0 To UBound($aTime) - 1
         For $j = 0 To UBound($aAlgo) - 1
 
@@ -1006,6 +1312,70 @@ Func _TOTP_SelfTest()
         ConsoleWrite("FAIL SHA1 T=0 expected=755224 actual=" & $sActual & " @error=" & $iError & @CRLF)
     EndIf
 
+    ; RFC 4226 Appendix D HOTP vectors (20-byte secret, counters 0-9).
+    Local Const $aHotpExpected[10] = [ _
+            "755224", "287082", "359152", "969429", "338314", _
+            "254676", "287922", "162583", "399871", "520489"]
+
+    For $i = 0 To UBound($aHotpExpected) - 1
+        $sActual = _TOTP_GenerateHOTP($aSecret[0], $i)
+        $iError = @error
+        If $iError Or Not ($sActual == $aHotpExpected[$i]) Then
+            $iFailed += 1
+            ConsoleWrite("FAIL HOTP counter=" & $i & " expected=" & $aHotpExpected[$i] & _
+                    " actual=" & $sActual & " @error=" & $iError & @CRLF)
+        EndIf
+    Next
+
+    ; HOTP uses the same algorithm selection as TOTP.
+    $sActual = _TOTP_GenerateHOTP($aSecret[1], 1, 8, "SHA256")
+    $iError = @error
+    If $iError Or Not ($sActual == "46119246") Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP SHA256 counter=1 actual=" & $sActual & " @error=" & $iError & @CRLF)
+    EndIf
+
+    ; Invalid counters must be rejected before any HMAC work.
+    _TOTP_GenerateHOTP($aSecret[0], -1)
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 2 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL negative HOTP counter was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_GenerateHOTP($aSecret[0], "1")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 2 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL string HOTP counter was accepted" & @CRLF)
+    EndIf
+
+    ; HOTP verification: exact counter, forward window and window rejection.
+    Local $bHotpValid = _TOTP_VerifyHOTP($aSecret[0], "287082", 1)
+    Local $iHotpMatch = @extended
+    If Not $bHotpValid Or $iHotpMatch <> 1 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP exact counter verification" & @CRLF)
+    EndIf
+
+    $bHotpValid = _TOTP_VerifyHOTP($aSecret[0], "287082", 0, 1)
+    $iHotpMatch = @extended
+    If Not $bHotpValid Or $iHotpMatch <> 1 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP window verification" & @CRLF)
+    EndIf
+
+    $bHotpValid = _TOTP_VerifyHOTP($aSecret[0], "287082", 0, 0)
+    $iError = @error
+    If $iError Or $bHotpValid Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP verification outside the window" & @CRLF)
+    EndIf
+
+    _TOTP_VerifyHOTP($aSecret[0], "12345", 0)
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 4 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP verification accepted a malformed code" & @CRLF)
+    EndIf
+
     ; Provisioning URI: normalization, UTF-8 encoding (ChrW(233) = e acute).
     Local $sURI = _TOTP_CreateProvisioningURI("gezd gnbv-gy3t qojq", " Jos" & ChrW(233) & " ", "ACME Co")
     Local $sURIExpected = "otpauth://totp/ACME%20Co:Jos%C3%A9?secret=GEZDGNBVGY3TQOJQ" & _
@@ -1014,6 +1384,33 @@ Func _TOTP_SelfTest()
     If Not ($sURI == $sURIExpected) Then
         $iFailed += 1
         ConsoleWrite("FAIL provisioning URI" & @CRLF)
+    EndIf
+
+    ; HOTP provisioning URI and round trip.
+    Local $sHotpURI = _TOTP_CreateHOTPProvisioningURI( _
+            "gezd gnbv-gy3t qojq gezd gnbv-gy3t qojq", "alice", "ACME Co", 42, 8, "sha256")
+    Local $sHotpURIExpected = "otpauth://hotp/ACME%20Co:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" & _
+            "&issuer=ACME%20Co&algorithm=SHA256&digits=8&counter=42"
+
+    If Not ($sHotpURI == $sHotpURIExpected) Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP provisioning URI" & @CRLF)
+    EndIf
+
+    _TOTP_CreateHOTPProvisioningURI($aSecret[0], "alice", "issuer", -1)
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 5 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP URI accepted a negative counter" & @CRLF)
+    EndIf
+
+    Local $aHotpParsed = _TOTP_ParseProvisioningURI($sHotpURI)
+    If @error Or UBound($aHotpParsed) <> 9 Or $aHotpParsed[0] <> "hotp" Or _
+            $aHotpParsed[1] <> "ACME Co:alice" Or $aHotpParsed[2] <> "ACME Co" Or _
+            $aHotpParsed[3] <> "alice" Or $aHotpParsed[4] <> $aSecret[0] Or _
+            $aHotpParsed[5] <> 8 Or $aHotpParsed[6] <> 0 Or _
+            $aHotpParsed[7] <> "SHA256" Or $aHotpParsed[8] <> 42 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP provisioning URI round trip" & @CRLF)
     EndIf
 
     ; A colon is forbidden in the label.
@@ -1025,13 +1422,13 @@ Func _TOTP_SelfTest()
     EndIf
 
     ; Invalid input types must be rejected.
-    _TOTP_Base32Decode(123)
+    __TOTP_Base32Decode(123)
     If @error = 0 Then
         $iFailed += 1
         ConsoleWrite("FAIL non-string Base32 input was accepted" & @CRLF)
     EndIf
 
-    _TOTP_GetAlgorithmID(123)
+    __TOTP_GetAlgorithmID(123)
     If @error = 0 Then
         $iFailed += 1
         ConsoleWrite("FAIL non-string algorithm was accepted" & @CRLF)
@@ -1074,7 +1471,7 @@ Func _TOTP_SelfTest()
 
     Local $bDigest
     For $j = 0 To UBound($aAlgo) - 1
-        $bDigest = _TOTP_HMAC(Binary("0x" & $sLongKey), $bMessage, _TOTP_GetAlgorithmID($aAlgo[$j]))
+        $bDigest = __TOTP_HMAC(Binary("0x" & $sLongKey), $bMessage, __TOTP_GetAlgorithmID($aAlgo[$j]))
         $iError = @error
         If $iError Or Not (Hex($bDigest) == $aDigest[$j]) Then
             $iFailed += 1
@@ -1083,8 +1480,8 @@ Func _TOTP_SelfTest()
     Next
 
     ; Base32 encoding (RFC 4648 section 10, padding removed).
-    If Not (_TOTP_Base32Encode(StringToBinary("f")) == "MY") Or _
-            Not (_TOTP_Base32Encode(StringToBinary("foobar")) == "MZXW6YTBOI") Then
+    If Not (__TOTP_Base32Encode(StringToBinary("f")) == "MY") Or _
+            Not (__TOTP_Base32Encode(StringToBinary("foobar")) == "MZXW6YTBOI") Then
         $iFailed += 1
         ConsoleWrite("FAIL Base32 encoding" & @CRLF)
     EndIf
@@ -1092,7 +1489,7 @@ Func _TOTP_SelfTest()
     ; Random secret: 20 bytes give 32 Base32 characters.
     Local $sRandom = _TOTP_GenerateSecret()
     $iError = @error
-    Local $bRandom = _TOTP_Base32Decode($sRandom)
+    Local $bRandom = __TOTP_Base32Decode($sRandom)
     If $iError Or StringLen($sRandom) <> 32 Or BinaryLen($bRandom) <> 20 Then
         $iFailed += 1
         ConsoleWrite("FAIL secret generation" & @CRLF)
@@ -1155,10 +1552,10 @@ Func _TOTP_SelfTest()
 
     ; Round trip: a URI built above must parse back to the same configuration.
     Local $aParsed = _TOTP_ParseProvisioningURI($sURI)
-    If @error Or UBound($aParsed) <> 8 Or $aParsed[0] <> "totp" Or _
+    If @error Or UBound($aParsed) <> 9 Or $aParsed[0] <> "totp" Or _
             $aParsed[2] <> "issuer" Or $aParsed[3] <> "user" Or _
             $aParsed[4] <> $aSecret[0] Or $aParsed[5] <> 6 Or $aParsed[6] <> 30 Or _
-            $aParsed[7] <> "SHA256" Then
+            $aParsed[7] <> "SHA256" Or $aParsed[8] <> -1 Then
         $iFailed += 1
         ConsoleWrite("FAIL provisioning URI round trip" & @CRLF)
     EndIf
@@ -1167,10 +1564,10 @@ Func _TOTP_SelfTest()
     $aParsed = _TOTP_ParseProvisioningURI("otpauth://totp/ACME%20Co%3Ajo%40example.com" & _
             "?secret=gezd%20gnbv-gy3t%20qojq&digits=%36&period=60&algorithm=sha512" & _
             "&issuer=ACME%20Co&edge=ignored")
-    If @error Or UBound($aParsed) <> 8 Or $aParsed[1] <> "ACME Co:jo@example.com" Or _
+    If @error Or UBound($aParsed) <> 9 Or $aParsed[1] <> "ACME Co:jo@example.com" Or _
             $aParsed[2] <> "ACME Co" Or $aParsed[3] <> "jo@example.com" Or _
             $aParsed[4] <> "GEZDGNBVGY3TQOJQ" Or $aParsed[5] <> 6 Or $aParsed[6] <> 60 Or _
-            $aParsed[7] <> "SHA512" Then
+            $aParsed[7] <> "SHA512" Or $aParsed[8] <> -1 Then
         $iFailed += 1
         ConsoleWrite("FAIL percent-encoded URI parsing" & @CRLF)
     EndIf
@@ -1182,6 +1579,13 @@ Func _TOTP_SelfTest()
         ConsoleWrite("FAIL label prefix issuer" & @CRLF)
     EndIf
 
+    ; A literal "=" in a query value or padded secret must not truncate it.
+    $aParsed = _TOTP_ParseProvisioningURI("otpauth://totp/alice?secret=MZXW6===&issuer=A=B")
+    If @error Or $aParsed[2] <> "A=B" Or $aParsed[4] <> "MZXW6" Then
+        $iFailed += 1
+        ConsoleWrite("FAIL equals sign in URI query value" & @CRLF)
+    EndIf
+
     ; Malformed URI configurations must be rejected with the right error.
     _TOTP_ParseProvisioningURI("otpauth://totp/alice?digits=6")
     If @error <> $TOTP_ERROR_INVALID_SECRET Then
@@ -1189,10 +1593,34 @@ Func _TOTP_SelfTest()
         ConsoleWrite("FAIL URI without secret was accepted" & @CRLF)
     EndIf
 
-    _TOTP_ParseProvisioningURI("otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ")
+    _TOTP_ParseProvisioningURI("otpauth://motp/alice?secret=GEZDGNBVGY3TQOJQ")
     If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 3 Then
         $iFailed += 1
-        ConsoleWrite("FAIL non-TOTP URI was accepted" & @CRLF)
+        ConsoleWrite("FAIL unsupported URI type was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_ParseProvisioningURI("otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 7 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP URI without counter was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_ParseProvisioningURI("otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ&counter=-1")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 7 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP URI with negative counter was accepted" & @CRLF)
+    EndIf
+
+    _TOTP_ParseProvisioningURI("otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ&counter=9223372036854775808")
+    If @error <> $TOTP_ERROR_INVALID_PARAMETER Or @extended <> 7 Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP URI with overflowing counter was accepted" & @CRLF)
+    EndIf
+
+    $aParsed = _TOTP_ParseProvisioningURI("otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ&counter=9223372036854775807")
+    If @error Or UBound($aParsed) <> 9 Or $aParsed[0] <> "hotp" Or $aParsed[8] <> $TOTP_MAX_COUNTER Then
+        $iFailed += 1
+        ConsoleWrite("FAIL HOTP maximum counter parsing" & @CRLF)
     EndIf
 
     _TOTP_ParseProvisioningURI("otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&digits=5")

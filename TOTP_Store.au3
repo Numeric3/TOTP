@@ -3,14 +3,16 @@
 
 ; #INDEX# ===================================================================
 ; Title .........: TOTP_Store
-; UDF Version ...: 2.0
+; UDF Version ...: 2.1
 ; AutoIt Version : 3.3.18.0
 ; Description ...: Persistent layer on top of TOTP.au3.
 ;                  Verifier      - enrollment, login check, anti-replay,
 ;                                  lockout, status/unlock and one-time
 ;                                  recovery codes.
-;                  Authenticator - otpauth:// import, account info and code
-;                                  generation.
+;                  Authenticator - otpauth://totp/ import, account info and
+;                                  code generation. The issuer is stored
+;                                  explicitly; legacy records without it
+;                                  still fall back to the label prefix.
 ; Author ........: Numeric1
 ; Remarks .......: Each record is encrypted with Windows DPAPI: only the same
 ;                  Windows account on the same machine can read it. Run a
@@ -40,6 +42,8 @@
 ; The optional $iNow parameter of verifier functions is a clock override for
 ; tests and deterministic replay; production code must leave it at Default.
 ; ============================================================================
+
+Global Const $TOTP_STORE_VERSION = "2.1.0"
 
 Global Const $TOTP_STORE_ERR_PARAMETER = 1
 Global Const $TOTP_STORE_ERR_STORAGE = 2
@@ -181,7 +185,7 @@ Func _TOTP_Store_List($sFile, $sKind = "")
             __TOTP_Load($sFile, $sId, "V", 7)
             If @error Then ContinueLoop
         ElseIf $sKind = "A" Then
-            __TOTP_Load($sFile, $sId, "A", 6)
+            __TOTP_Load($sFile, $sId, "A", 7)
             If @error Then ContinueLoop
         EndIf
 
@@ -197,8 +201,10 @@ EndFunc   ;==>_TOTP_Store_List
 
 ; Imports an otpauth://totp/ URI. The label, issuer and query parameters are
 ; percent-decoded and validated by _TOTP_ParseProvisioningURI.
+; HOTP URIs are rejected: this vault only generates time-based codes.
 ; @extended on failure: 1 = malformed URI or unsupported parameters,
-;                        2 = invalid secret or algorithm.
+;                        2 = invalid secret or algorithm,
+;                        3 = provisioning URI is not TOTP.
 Func _TOTP_Auth_Import($sFile, $sId, $sURI)
     If Not __TOTP_IsId($sId) Or Not IsString($sURI) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 0, False)
 
@@ -208,8 +214,11 @@ Func _TOTP_Auth_Import($sFile, $sId, $sURI)
         Return SetError($TOTP_STORE_ERR_PARAMETER, $iReason, False)
     EndIf
 
+    If $aParsed[0] <> "totp" Then Return SetError($TOTP_STORE_ERR_PARAMETER, 3, False)
+
     Local $sRecord = "A|" & $aParsed[4] & "|" & $aParsed[5] & "|" & $aParsed[6] & "|" & _
-            $aParsed[7] & "|" & Hex(StringToBinary($aParsed[1], 4))
+            $aParsed[7] & "|" & Hex(StringToBinary($aParsed[1], 4)) & "|" & _
+            Hex(StringToBinary($aParsed[2], 4))
 
     Local $hLock = __TOTP_Lock($sFile)
     If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
@@ -225,10 +234,10 @@ EndFunc   ;==>_TOTP_Auth_Import
 ; Generates the current code. @extended = seconds left before it expires.
 Func _TOTP_Auth_GetCode($sFile, $sId)
     If Not __TOTP_IsId($sId) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 0, "")
-    Local $aRec = __TOTP_Load($sFile, $sId, "A", 6)
+    Local $aRec = __TOTP_Load($sFile, $sId, "A", 7)
     If @error Then Return SetError(@error, 0, "")
 
-    Local $iNow = _TOTP_GetUnixTime()
+    Local $iNow = __TOTP_GetUnixTime()
     If @error Then Return SetError($TOTP_STORE_ERR_STATE, 0, "")
 
     Local $sCode = _TOTP_Generate($aRec[1], Int($aRec[2]), Int($aRec[3]), $iNow, $aRec[4])
@@ -240,30 +249,36 @@ EndFunc   ;==>_TOTP_Auth_GetCode
 ; Returns the public information of an authenticator account (no secret).
 ; Result (0-based, 6 elements):
 ;   [0] label   - decoded label, e.g. "ACME Co:alice@example.com"
-;   [1] issuer  - label prefix or empty string
+;   [1] issuer  - stored issuer parameter, or label prefix for legacy records
 ;   [2] account - account name part of the label
 ;   [3] digits  - 6-8
 ;   [4] period  - seconds
 ;   [5] algorithm - "SHA1", "SHA256" or "SHA512"
 Func _TOTP_Auth_GetInfo($sFile, $sId)
     If Not __TOTP_IsId($sId) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 0, 0)
-    Local $aRec = __TOTP_Load($sFile, $sId, "A", 6)
+    Local $aRec = __TOTP_Load($sFile, $sId, "A", 7)
     If @error Then Return SetError(@error, 0, 0)
 
     Local $sLabel = ""
     If $aRec[5] <> "" Then $sLabel = BinaryToString(Binary("0x" & $aRec[5]), 4)
 
+    Local $sIssuerStored = ""
+    If $aRec[6] <> "" Then $sIssuerStored = BinaryToString(Binary("0x" & $aRec[6]), 4)
+
     Local $aResult[6]
     $aResult[0] = $sLabel
 
     Local $iColon = StringInStr($sLabel, ":")
+    Local $sLabelIssuer = ""
     If $iColon Then
-        $aResult[1] = StringStripWS(StringLeft($sLabel, $iColon - 1), 3)
+        $sLabelIssuer = StringStripWS(StringLeft($sLabel, $iColon - 1), 3)
         $aResult[2] = StringStripWS(StringMid($sLabel, $iColon + 1), 3)
     Else
-        $aResult[1] = ""
         $aResult[2] = StringStripWS($sLabel, 3)
     EndIf
+
+    $aResult[1] = StringStripWS($sIssuerStored, 3)
+    If $aResult[1] = "" Then $aResult[1] = $sLabelIssuer
 
     $aResult[3] = Number($aRec[2])
     $aResult[4] = Number($aRec[3])
@@ -494,7 +509,7 @@ EndFunc   ;==>__TOTP_Open
 ; or negative override, so a caller cannot coerce an invalid value to 0.
 Func __TOTP_NormalizeTime($iNow)
     If IsKeyword($iNow) = 1 Then
-        $iNow = _TOTP_GetUnixTime()
+        $iNow = __TOTP_GetUnixTime()
         If @error Then Return SetError($TOTP_STORE_ERR_STATE, 0, 0)
     ElseIf Not IsInt($iNow) Or $iNow < 0 Then
         Return SetError($TOTP_STORE_ERR_PARAMETER, 0, 0)
@@ -561,6 +576,14 @@ Func __TOTP_Load($sFile, $sId, $sKind, $iFields)
     If UBound($aParts) <> 2 Or $aParts[0] <> StringLower($sId) Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
 
     Local $aRec = StringSplit($aParts[1], "|", 2)
+
+    ; v2.0 authenticator records had 6 fields and no stored issuer. Add an
+    ; empty field so old vaults remain readable and fall back to the label.
+    If $sKind = "A" And UBound($aRec) = 6 Then
+        ReDim $aRec[7]
+        $aRec[6] = ""
+    EndIf
+
     If UBound($aRec) <> $iFields Or $aRec[0] <> $sKind Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
 
     Return SetError(0, 0, $aRec)
@@ -792,6 +815,46 @@ Func __TOTP_RunStoreTest($sFile)
     ; Removing an unknown account must not report success.
     Local $bRemoved = _TOTP_Store_Remove($sFile, "encoded")
     If $bRemoved Or @error <> $TOTP_STORE_ERR_NOT_FOUND Then Return 37
+
+    ; --- Version and issuer persistence ----------------------------------
+    If Not IsString($TOTP_STORE_VERSION) Or $TOTP_STORE_VERSION = "" Then Return 38
+
+    ; Issuer parameter must be kept even when it is not the label prefix.
+    Local $sIssuerOnlyURI = "otpauth://totp/alice?secret=" & $aSecret[0] & "&issuer=ACME"
+    If Not _TOTP_Auth_Import($sFile, "issueronly", $sIssuerOnlyURI) Then Return 39
+
+    Local $aIssuerInfo = _TOTP_Auth_GetInfo($sFile, "issueronly")
+    If @error Or $aIssuerInfo[0] <> "alice" Or $aIssuerInfo[1] <> "ACME" Or _
+            $aIssuerInfo[2] <> "alice" Then Return 40
+
+    ; A literal "=" inside the issuer value must survive import.
+    Local $sEqualsIssuerURI = "otpauth://totp/LabelPrefix:alice?secret=" & $aSecret[0] & "&issuer=A=B"
+    If Not _TOTP_Auth_Import($sFile, "equalsissuer", $sEqualsIssuerURI) Then Return 41
+
+    $aIssuerInfo = _TOTP_Auth_GetInfo($sFile, "equalsissuer")
+    If @error Or $aIssuerInfo[0] <> "LabelPrefix:alice" Or $aIssuerInfo[1] <> "A=B" Or _
+            $aIssuerInfo[2] <> "alice" Then Return 42
+
+    ; HOTP provisioning URIs are not accepted by the TOTP authenticator vault.
+    Local $bHotpImported = _TOTP_Auth_Import($sFile, "hotp", _
+            _TOTP_CreateHOTPProvisioningURI($aSecret[0], "alice", "Test", 0))
+    If $bHotpImported Or @error <> $TOTP_STORE_ERR_PARAMETER Or @extended <> 3 Then Return 43
+
+    ; Legacy v2.0 records (6 fields, no stored issuer) remain readable.
+    Local $sLegacyAuthRecord = "A|" & $aSecret[0] & "|6|30|SHA1|" & _
+            Hex(StringToBinary("Old:alice", 4))
+    __TOTP_Save($sFile, "legacyauth", $sLegacyAuthRecord)
+    If @error Then Return 44
+
+    Local $aOldInfo = _TOTP_Auth_GetInfo($sFile, "legacyauth")
+    If @error Or $aOldInfo[0] <> "Old:alice" Or $aOldInfo[1] <> "Old" Or _
+            $aOldInfo[2] <> "alice" Then Return 45
+
+    Local $aAllIds = _TOTP_Store_List($sFile, "A")
+    If @error Or UBound($aAllIds) <> 4 Then Return 46
+
+    $sCode = _TOTP_Auth_GetCode($sFile, "legacyauth")
+    If @error Or StringLen($sCode) <> 6 Or Not StringIsDigit($sCode) Then Return 47
 
     Return 0
 EndFunc   ;==>__TOTP_RunStoreTest

@@ -1,6 +1,6 @@
 # TOTP for AutoIt
 
-Time-based one-time passwords (RFC 6238 / RFC 4226) in pure AutoIt: a core UDF, a DPAPI-encrypted persistence layer with a full verifier and authenticator, and a small desktop authenticator GUI.
+Time-based and HMAC-based one-time passwords (RFC 6238 / RFC 4226) in pure AutoIt: a core UDF, a DPAPI-encrypted persistence layer with a full verifier and authenticator, and a small desktop authenticator GUI.
 
 No external binaries, no add-on libraries: only Windows CryptoAPI (`Advapi32.dll` through `Crypt.au3`) and DPAPI (`crypt32.dll`).
 
@@ -8,11 +8,14 @@ No external binaries, no add-on libraries: only Windows CryptoAPI (`Advapi32.dll
 
 | File | Version | Role |
 |---|---|---|
-| `TOTP.au3` | 6.0 | Core UDF: Base32 (RFC 4648), HMAC (RFC 2104), TOTP/HOTP generation and verification, `otpauth://` URI builder and parser |
-| `TOTP_Store.au3` | 2.0 | DPAPI-encrypted records: verifier (enrollment, login, anti-replay, lockout, recovery codes) and authenticator (import, account info, code generation) |
-| `TOTP_Authenticator.au3` | 2.0 | Desktop authenticator GUI (uses `TOTP_Store.au3`) |
+| `TOTP.au3` | 7.0 | Core UDF: Base32 (RFC 4648), HMAC (RFC 2104), TOTP (RFC 6238) and HOTP (RFC 4226) generation and verification, `otpauth://` URI builders and parser |
+| `TOTP_Store.au3` | 2.1 | DPAPI-encrypted records: verifier (enrollment, login, anti-replay, lockout, recovery codes) and authenticator (import, issuer-aware account info, code generation) |
+| `TOTP_Authenticator.au3` | 2.1 | Desktop authenticator GUI (uses `TOTP_Store.au3`) |
+| `LICENSE` | - | MIT License |
 
-Keep the three files in the same directory: `TOTP_Store.au3` includes `TOTP.au3` by relative path.
+Keep the three AutoIt files in the same directory: `TOTP_Store.au3` includes `TOTP.au3` by relative path.
+
+Version constants: `$TOTP_VERSION`, `$TOTP_STORE_VERSION`, `$TOTP_AUTHENTICATOR_VERSION`.
 
 ## Requirements
 
@@ -42,23 +45,41 @@ EndIf
 Local $iSecondsLeft = _TOTP_GetRemainingSeconds()
 ```
 
+### HOTP (RFC 4226)
+
+```autoit
+; Build a provisioning URI for a counter-based account
+Local $sHotpURI = _TOTP_CreateHOTPProvisioningURI($sSecret, "alice@example.com", "ACME Co", 0)
+
+; Generate the code for the current counter (0 to $TOTP_MAX_COUNTER)
+Local $sHotpCode = _TOTP_GenerateHOTP($sSecret, $iCounter)
+
+; Verify a code against the expected counter and a forward window
+Local $bHotpValid = _TOTP_VerifyHOTP($sSecret, $sHotpCode, $iCounter, 1)
+If $bHotpValid Then
+    ; @extended = matched counter; store (matched + 1) and reject old counters
+    $iCounter = @extended + 1
+EndIf
+```
+
 ### Parsing an imported provisioning URI
 
 ```autoit
 Local $aInfo = _TOTP_ParseProvisioningURI($sURI)
 If Not @error Then
-    ; $aInfo[0] type      "totp"
+    ; $aInfo[0] type      "totp" or "hotp"
     ; $aInfo[1] label     decoded, e.g. "ACME Co:alice@example.com"
     ; $aInfo[2] issuer    issuer parameter or label prefix
     ; $aInfo[3] account   account part of the label
     ; $aInfo[4] secret    normalized Base32 secret
     ; $aInfo[5] digits    6-8
-    ; $aInfo[6] period    seconds
+    ; $aInfo[6] period    seconds for TOTP, 0 for HOTP
     ; $aInfo[7] algorithm "SHA1", "SHA256" or "SHA512"
+    ; $aInfo[8] counter   HOTP counter, -1 for TOTP
 EndIf
 ```
 
-The parser percent-decodes the label and every query value, validates the secret, digits, period and algorithm, ignores unknown parameters, and rejects anything that is not a valid `otpauth://totp/` URI.
+The parser percent-decodes the label and every query value, validates the secret, digits, period or counter, and algorithm, ignores unknown parameters, and accepts `otpauth://totp/` and `otpauth://hotp/` URIs. A literal `=` inside a query value is preserved because only the first `=` separates the parameter name from its value.
 
 ### Verifier (server side)
 
@@ -120,6 +141,8 @@ Run `TOTP_Authenticator.au3` with AutoIt (or compile it). The vault is stored in
 - **Refresh**: forces an immediate refresh; codes otherwise update every second.
 - Columns: account ID, decoded service/account label, formatted code, seconds left.
 
+Only `otpauth://totp/` URIs are imported by the authenticator vault; HOTP URIs are rejected. The issuer is stored with each record, so an issuer that differs from the label prefix is still reported by `_TOTP_Auth_GetInfo`.
+
 ## API reference
 
 ### `TOTP.au3`
@@ -127,17 +150,20 @@ Run `TOTP_Authenticator.au3` with AutoIt (or compile it). The vault is stored in
 | Function | Description |
 |---|---|
 | `_TOTP_Generate($sSecret, $iDigits, $iPeriod, $iUnixTime, $sAlgorithm)` | Generate a TOTP code (RFC 6238) |
+| `_TOTP_GenerateHOTP($sSecret, $iCounter, $iDigits, $sAlgorithm)` | Generate an HOTP code (RFC 4226); counter 0 to `$TOTP_MAX_COUNTER` |
 | `_TOTP_GenerateSecret($iBytes = 20)` | Generate a cryptographically random Base32 secret |
-| `_TOTP_Verify($sSecret, $sCode, $iWindow, $iDigits, $iPeriod, $iUnixTime, $sAlgorithm)` | Verify a code; True and `@extended` = matched step |
+| `_TOTP_Verify($sSecret, $sCode, $iWindow, $iDigits, $iPeriod, $iUnixTime, $sAlgorithm)` | Verify a TOTP code; True and `@extended` = matched step |
+| `_TOTP_VerifyHOTP($sSecret, $sCode, $iCounter, $iWindow, $iDigits, $sAlgorithm)` | Verify an HOTP code; True and `@extended` = matched counter |
 | `_TOTP_GetRemainingSeconds($iPeriod = 30, $iUnixTime = Default)` | Seconds left in the current step |
-| `_TOTP_CreateProvisioningURI($sSecret, $sAccountName, $sIssuer, ...)` | Build an `otpauth://` URI |
-| `_TOTP_ParseProvisioningURI($sURI)` | Parse and validate an `otpauth://` URI |
+| `_TOTP_CreateProvisioningURI($sSecret, $sAccountName, $sIssuer, ...)` | Build an `otpauth://totp/` URI |
+| `_TOTP_CreateHOTPProvisioningURI($sSecret, $sAccountName, $sIssuer, $iCounter, ...)` | Build an `otpauth://hotp/` URI |
+| `_TOTP_ParseProvisioningURI($sURI)` | Parse and validate an `otpauth://totp/` or `otpauth://hotp/` URI |
 | `_TOTP_FormatCode($sCode, $iGroup = 3)` | Display formatting only, e.g. `"123 456"` |
 | `_TOTP_Equals($sFirst, $sSecond)` | Constant-time string comparison |
 | `_TOTP_URIEncode($sText)` / `_TOTP_URIDecode($sText)` | RFC 3986 UTF-8 percent codec |
 | `_TOTP_SelfTest()` | Full RFC test suite (returns True on success) |
 
-Supported algorithms: `SHA1`, `SHA256`, `SHA512`. Digits: 6-8. Period: 1-86400 seconds.
+Supported algorithms: `SHA1`, `SHA256`, `SHA512`. Digits: 6-8. Period: 1-86400 seconds. HOTP counters: 0 to `$TOTP_MAX_COUNTER` (9223372036854775807). Internal helpers use the `__TOTP_` prefix.
 
 ### `TOTP_Store.au3`
 
@@ -165,9 +191,9 @@ Convention: a verifier check returns `False` with `@error = 0` when the code is 
 | `_TOTP_Verifier_GetStatus($sFile, $sId)` | Status array without modifying the record |
 | `_TOTP_Verifier_Unlock($sFile, $sId)` | Administrative unlock (clears failures and lockout) |
 | `_TOTP_Verifier_RegenerateRecovery($sFile, $sId, $sCode)` | Replace all recovery codes after a valid TOTP code |
-| `_TOTP_Auth_Import($sFile, $sId, $sURI)` | Import an `otpauth://` URI into an authenticator vault |
+| `_TOTP_Auth_Import($sFile, $sId, $sURI)` | Import an `otpauth://totp/` URI into an authenticator vault (HOTP rejected) |
 | `_TOTP_Auth_GetCode($sFile, $sId)` | Current code; `@extended` = seconds left |
-| `_TOTP_Auth_GetInfo($sFile, $sId)` | Public account information (no secret) |
+| `_TOTP_Auth_GetInfo($sFile, $sId)` | Public account information (no secret), including the stored issuer |
 | `_TOTP_Store_List($sFile, $sKind = "")` | List account IDs, optionally only `"V"` or `"A"` records |
 | `_TOTP_Store_Remove($sFile, $sId)` | Remove an account (caller must authorize) |
 | `_TOTP_Store_SelfTest()` | Full store/verifier/authenticator test suite |
@@ -192,7 +218,7 @@ The optional `$iNow` parameter of verifier functions is a clock override intende
 - Any process running under the same Windows account can decrypt the vault. DPAPI protects data at rest, not against malware running as the user.
 - A copy of an older vault file can be restored by someone who can write to it (rollback). Protect file permissions and backups accordingly.
 - Use separate vault files for the verifier and the authenticator.
-- The system clock must be accurate; the default verification window is ±1 time step.
+- The system clock must be accurate; the default verification window is +/-1 time step.
 
 ## Self-tests
 
@@ -207,11 +233,31 @@ ConsoleWrite("Store: " & _TOTP_Store_SelfTest() & " (error " & @error & ", step 
 
 Coverage:
 
-- RFC 6238 Appendix B vectors for SHA1/SHA256/SHA512, RFC 4226 counter 0, RFC 4231 long-key HMAC vectors, RFC 4648 Base32 encoding.
-- URI building, round-trip parsing, percent-encoding/decoding, malformed URIs and parameters, display formatting, constant-time equality.
+- RFC 6238 Appendix B vectors for SHA1/SHA256/SHA512, RFC 4226 HOTP counters 0-9, RFC 4231 long-key HMAC vectors, RFC 4648 Base32 encoding.
+- TOTP and HOTP URI building, round-trip parsing, literal `=` in query values, padded secrets, percent-encoding/decoding, malformed URIs and parameters, counter bounds, display formatting, constant-time equality.
+- HOTP counter validation and forward-window verification.
 - Enrollment, confirmation, anti-replay, recovery code consumption/reuse/regeneration, legacy recovery hashes, lockout and exponential back-off, administrative unlock, tampered records, invalid clock overrides, authenticator import/info/listing/removal.
+- Issuer persistence when it differs from the label prefix, HOTP URI rejection by the authenticator vault, and legacy 6-field authenticator records.
 
 ## Changelog
+
+### 2.1 / 7.0
+
+**`TOTP.au3` 7.0**
+- Added `_TOTP_GenerateHOTP`, `_TOTP_VerifyHOTP` and `_TOTP_CreateHOTPProvisioningURI`.
+- `_TOTP_ParseProvisioningURI` now accepts both `otpauth://totp/` and `otpauth://hotp/` URIs and returns a 9-element array with the HOTP counter (`[8]`, -1 for TOTP).
+- Fixed query values containing `=`: only the first `=` separates name and value, so issuers such as `A=B` and padded secrets are preserved.
+- Renamed internal helpers to the `__TOTP_` prefix.
+- Added `$TOTP_VERSION` and `$TOTP_MAX_COUNTER`; extended self-tests.
+
+**`TOTP_Store.au3` 2.1**
+- Authenticator records now store the issuer explicitly; `_TOTP_Auth_GetInfo` returns it even when it differs from the label prefix.
+- Legacy v2.0 6-field authenticator records remain readable and fall back to the label prefix.
+- `_TOTP_Auth_Import` rejects HOTP URIs with `$TOTP_STORE_ERR_PARAMETER` and `@extended = 3`.
+- Added `$TOTP_STORE_VERSION`; extended self-test (issuer persistence, literal `=`, HOTP rejection, legacy records).
+
+**`TOTP_Authenticator.au3` 2.1**
+- Added `$TOTP_AUTHENTICATOR_VERSION`; uses the issuer-aware store layer.
 
 ### 2.0 / 6.0
 
@@ -235,3 +281,7 @@ Coverage:
 
 ### 1.0 / 5.0
 - Initial release: RFC 6238 core, DPAPI store, verifier and minimal authenticator GUI.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

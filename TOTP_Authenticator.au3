@@ -4,11 +4,13 @@
 #include "TOTP_Store.au3"
 
 ; Title .........: TOTP_Authenticator
-; Version .......: 2.0
+; Version .......: 2.1
 ; AutoIt Version : 3.3.18.0
 ; Description ...: Desktop TOTP authenticator.
 ;                  Secrets are DPAPI-protected per Windows account in
 ;                  %APPDATA%\TOTP_Authenticator\accounts.ini.
+
+Global Const $TOTP_AUTHENTICATOR_VERSION = "2.1.0"
 
 Global Const $g_sVaultDir = @AppDataDir & "\TOTP_Authenticator"
 Global Const $g_sVaultFile = $g_sVaultDir & "\accounts.ini"
@@ -23,7 +25,7 @@ Global $g_iStatusHoldMs = 0
 Global $g_hGUI = GUICreate("TOTP Authenticator", 720, 460)
 Global $g_idHeader = GUICtrlCreateLabel("TOTP Authenticator", 16, 10, 500, 28)
 GUICtrlSetFont($g_idHeader, 15, 600, 0, "Segoe UI")
-Global $g_idSubtitle = GUICtrlCreateLabel("Time-based one-time passwords  ·  secrets sealed with Windows DPAPI", 18, 42, 600, 18)
+Global $g_idSubtitle = GUICtrlCreateLabel("Time-based one-time passwords  |  secrets sealed with Windows DPAPI", 18, 42, 600, 18)
 GUICtrlSetColor($g_idSubtitle, 0x6B6B6B)
 
 Global $g_idList = GUICtrlCreateListView("Account|Service / Account|Code|Expires", 16, 68, 688, 300)
@@ -135,8 +137,8 @@ Func _Refresh()
     If $g_hStatusHold = 0 Or TimerDiff($g_hStatusHold) > $g_iStatusHoldMs Then
         $g_hStatusHold = 0
         Local $sAccounts = ($iCount = 1) ? "account" : "accounts"
-        GUICtrlSetData($g_idStatus, $iCount & " " & $sAccounts & "  ·  refreshed " & _
-                StringFormat("%02d:%02d:%02d", @HOUR, @MIN, @SEC) & "  ·  codes are generated locally")
+        GUICtrlSetData($g_idStatus, $iCount & " " & $sAccounts & "  |  refreshed " & _
+                StringFormat("%02d:%02d:%02d", @HOUR, @MIN, @SEC) & "  |  codes are generated locally")
     EndIf
 
 EndFunc   ;==>_Refresh
