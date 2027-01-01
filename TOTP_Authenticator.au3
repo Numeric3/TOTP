@@ -11,7 +11,7 @@
 Opt('MustDeclareVars', 1)
 
 ; Title .........: TOTP_Authenticator
-; Version .......: 2.2
+; Version .......: 3.0
 ; AutoIt Version : 3.3.18.0
 ; Description ...: Desktop TOTP authenticator.
 ;                  Secrets are DPAPI-protected per Windows account in
@@ -19,9 +19,13 @@ Opt('MustDeclareVars', 1)
 ;                  Codes are masked by default, recalculated only when their
 ;                  time step changes, copied values clear from the clipboard
 ;                  after 30 seconds, and the session locks after 60 seconds
-;                  of inactivity. QR preview uses QRC.au3 (Numeric3/QRCode).
+;                  of inactivity. An optional master password protects the
+;                  vault across sessions and is required after auto-lock and
+;                  at startup. Accounts can be imported from Google
+;                  Authenticator migration QR URIs. QR preview uses QRC.au3
+;                  (Numeric3/QRCode).
 
-Global Const $TOTP_AUTHENTICATOR_VERSION = "2.2.0"
+Global Const $TOTP_AUTHENTICATOR_VERSION = "3.0.0"
 Global Const $TOTP_CLIPBOARD_CLEAR_MS = 30000
 Global Const $TOTP_AUTO_LOCK_MS = 60000
 Global Const $TOTP_GUI_BG = 0xF0F0F0
@@ -70,16 +74,18 @@ _GUICtrlListView_SetColumnWidth($g_idList, 3, 100)
 GUICtrlSetFont($g_idList, 10, 400, 0, "Consolas")
 
 Global $g_idAdd = GUICtrlCreateButton("Add from URI...", 16, 470, 120, 30)
-Global $g_idCopy = GUICtrlCreateButton("Copy code", 144, 470, 100, 30)
-Global $g_idReveal = GUICtrlCreateButton("Reveal codes", 252, 470, 120, 30)
-Global $g_idQR = GUICtrlCreateButton("Show QR", 380, 470, 100, 30)
-Global $g_idExportURI = GUICtrlCreateButton("Export URI", 488, 470, 100, 30)
-Global $g_idRefresh = GUICtrlCreateButton("Refresh", 784, 470, 100, 30)
+Global $g_idCopy = GUICtrlCreateButton("Copy code", 144, 470, 90, 30)
+Global $g_idReveal = GUICtrlCreateButton("Reveal codes", 242, 470, 110, 30)
+Global $g_idQR = GUICtrlCreateButton("Show QR", 360, 470, 90, 30)
+Global $g_idExportURI = GUICtrlCreateButton("Export URI", 458, 470, 90, 30)
+Global $g_idImportMigration = GUICtrlCreateButton("Import Migration...", 556, 470, 130, 30)
+Global $g_idPassword = GUICtrlCreateButton("Password...", 694, 470, 100, 30)
+Global $g_idRefresh = GUICtrlCreateButton("Refresh", 802, 470, 82, 30)
 
 Global $g_idImportJSON = GUICtrlCreateButton("Import JSON...", 16, 510, 120, 30)
 Global $g_idExportJSON = GUICtrlCreateButton("Export JSON...", 144, 510, 120, 30)
 Global $g_idDelete = GUICtrlCreateButton("Delete", 272, 510, 90, 30)
-Global $g_idHint = GUICtrlCreateLabel("Ctrl+C copy  |  Ctrl+H reveal  |  Ctrl+F search  |  Ctrl+Q QR  |  Ctrl+R refresh", 380, 516, 500, 18)
+Global $g_idHint = GUICtrlCreateLabel("Ctrl+C copy | Ctrl+H reveal | Ctrl+F search | Ctrl+Q QR | Ctrl+R refresh", 380, 516, 504, 18)
 GUICtrlSetColor($g_idHint, 0x6B6B6B)
 
 GUICtrlSetTip($g_idAdd, "Import an otpauth://totp/ URI (Ctrl+N)")
@@ -87,6 +93,8 @@ GUICtrlSetTip($g_idCopy, "Copy the selected code; clipboard clears after 30 s (C
 GUICtrlSetTip($g_idReveal, "Show or hide codes (Ctrl+H)")
 GUICtrlSetTip($g_idQR, "Show a QR code for the selected account URI (Ctrl+Q)")
 GUICtrlSetTip($g_idExportURI, "Copy the selected account provisioning URI; clears after 30 s (Ctrl+E)")
+GUICtrlSetTip($g_idImportMigration, "Import a Google Authenticator otpauth-migration:// URI (Ctrl+M)")
+GUICtrlSetTip($g_idPassword, "Set, change or remove the vault master password (Ctrl+P)")
 GUICtrlSetTip($g_idRefresh, "Refresh codes now (Ctrl+R)")
 GUICtrlSetTip($g_idImportJSON, "Import accounts from a JSON export (Ctrl+O)")
 GUICtrlSetTip($g_idExportJSON, "Export all accounts to JSON; contains secrets (Ctrl+S)")
@@ -99,14 +107,17 @@ GUICtrlSetState($g_idFocusSearch, $GUI_HIDE)
 Global $g_idStatus = GUICtrlCreateLabel("", 16, 555, 868, 20)
 GUICtrlSetColor($g_idStatus, 0x555555)
 
-Local $aAccel[9][2] = [ _
+Local $aAccel[11][2] = [ _
         ["^c", $g_idCopy], ["^h", $g_idReveal], ["^f", $g_idFocusSearch], _
         ["^q", $g_idQR], ["^r", $g_idRefresh], ["^n", $g_idAdd], _
-        ["^e", $g_idExportURI], ["^o", $g_idImportJSON], ["^s", $g_idExportJSON]]
+        ["^e", $g_idExportURI], ["^o", $g_idImportJSON], ["^s", $g_idExportJSON], _
+        ["^m", $g_idImportMigration], ["^p", $g_idPassword]]
 GUISetAccelerators($aAccel, $g_hGUI)
 
+If _TOTP_Store_IsProtected($g_sVaultFile) Then $g_bLocked = True
 _ApplyFilter(True)
 GUISetState(@SW_SHOW, $g_hGUI)
+If $g_bLocked Then _UnlockVault()
 
 Local $iLastSearchCheck = TimerInit(), $sLastFilterText = "", $sSearchText = ""
 Local $iMsg = 0
@@ -139,6 +150,10 @@ While 1
             _ImportJSON()
         Case $g_idExportJSON
             _ExportJSON()
+        Case $g_idImportMigration
+            _ImportMigration()
+        Case $g_idPassword
+            _ManagePassword()
         Case $g_idFocusSearch
             GUICtrlSetState($g_idSearch, $GUI_FOCUS)
     EndSwitch
@@ -169,6 +184,7 @@ While 1
     Sleep(15)
 WEnd
 
+_TOTP_Store_Lock($g_sVaultFile)
 GUIDelete($g_hGUI)
 
 Func _LoadAccounts()
@@ -421,11 +437,34 @@ EndFunc   ;==>_ToggleReveal
 
 Func _UnlockVault()
     If Not $g_bLocked Then Return
+
+    If _TOTP_Store_IsProtected($g_sVaultFile) Then
+        Local $sPassword = InputBox("Unlock vault", "Enter the master password:", "", "*", 420, 150, Default, Default, 0, $g_hGUI)
+        If @error Then
+            _Refresh(False)
+            _SetStatus("Vault locked. Click Unlock to enter your master password.", 4000)
+            Return
+        EndIf
+
+        If Not _TOTP_Store_Unlock($g_sVaultFile, $sPassword) Then
+            Local $iError = @error, $iExtended = @extended
+            $sPassword = ""
+            _Refresh(False)
+            If $iError = $TOTP_STORE_ERR_PASSWORD And $iExtended = 2 Then
+                _SetStatus("Wrong master password. Vault stays locked.", 4000)
+            Else
+                _SetStatus("Could not unlock vault (@error = " & $iError & ", @extended = " & $iExtended & ").", 4000)
+            EndIf
+            Return
+        EndIf
+        $sPassword = ""
+    EndIf
+
     $g_bLocked = False
     $g_bRevealed = False
     $g_iLastActivity = TimerInit()
     GUICtrlSetData($g_idReveal, "Reveal codes")
-    _Refresh(True)
+    _ApplyFilter(True)
     _SetStatus("Unlocked. Codes stay masked until you click Reveal codes.", 3500)
 EndFunc   ;==>_UnlockVault
 
@@ -433,6 +472,7 @@ Func _LockVault()
     If $g_bLocked Then Return
     $g_bLocked = True
     $g_bRevealed = False
+    _TOTP_Store_Lock($g_sVaultFile)
     _ClearClipboardIfOurs()
     Local $i
     For $i = 0 To UBound($g_aCodes) - 1
@@ -730,3 +770,170 @@ Func _ExportJSON()
     $g_iLastActivity = TimerInit()
     _SetStatus("Accounts exported to " & $sPath, 5000)
 EndFunc   ;==>_ExportJSON
+
+Func _ImportMigration()
+    If Not _RequireUnlocked() Then Return
+    $g_iLastActivity = TimerInit()
+
+    Local $sURI = InputBox("Import migration", "Paste the otpauth-migration://offline?data=... URI:", "", "*", 520, 150, Default, Default, 0, $g_hGUI)
+    If @error Then Return
+    $sURI = StringStripWS($sURI, 3)
+    If $sURI = "" Then
+        _SetStatus("No migration URI provided.", 3000)
+        Return
+    EndIf
+
+    Local $aImported = _TOTP_Auth_ImportMigration($g_sVaultFile, $sURI)
+    Local $iError = @error, $iExtended = @extended
+    $g_iLastActivity = TimerInit()
+
+    If $iError Then
+        Local $sReason
+        Switch $iError
+            Case $TOTP_STORE_ERR_PARAMETER
+                Switch $iExtended
+                    Case 1
+                        $sReason = "Invalid migration URI. Expected otpauth-migration://offline?data=..."
+                    Case 2
+                        $sReason = "The migration payload is malformed or contains no accounts."
+                    Case 3
+                        $sReason = "The payload contains an unsupported entry." & @CRLF & _
+                                "Only TOTP accounts with SHA1, SHA256 or SHA512 and 6 or 8 digits are accepted." & @CRLF & _
+                                "HOTP and MD5 entries cannot be imported."
+                    Case 4
+                        $sReason = "Could not generate unique account IDs for the import."
+                    Case Else
+                        $sReason = "Invalid migration payload."
+                EndSwitch
+            Case $TOTP_STORE_ERR_PASSWORD
+                $sReason = "The vault is locked. Unlock it first."
+            Case Else
+                $sReason = "Import failed (@error = " & $iError & ", @extended = " & $iExtended & ")."
+        EndSwitch
+        MsgBox(16, "Import migration", $sReason, 0, $g_hGUI)
+        Return
+    EndIf
+
+    Local $iCount = UBound($aImported)
+    If $iCount > 0 Then _ApplyFilter(True)
+    _SetStatus("Migration import: " & $iCount & " account(s) added, " & $iExtended & " already present.", 5000)
+EndFunc   ;==>_ImportMigration
+
+Func _ManagePassword()
+    If Not _RequireUnlocked() Then Return
+    $g_iLastActivity = TimerInit()
+
+    Local $bProtected = _TOTP_Store_IsProtected($g_sVaultFile)
+    If @error Then
+        MsgBox(16, "Master password", "The vault metadata is unreadable (@error = " & @error & ").", 0, $g_hGUI)
+        Return
+    EndIf
+
+    Local $iDialogH = $bProtected ? 292 : 236
+    GUISetState(@SW_DISABLE, $g_hGUI)
+    Local $hDlg = GUICreate("Master password", 460, $iDialogH, -1, -1, -1, -1, $g_hGUI)
+    GUISetBkColor($TOTP_GUI_BG, $hDlg)
+
+    Local $iY = 16
+    Local $idCur = 0
+    If $bProtected Then
+        GUICtrlCreateLabel("Current password:", 16, $iY, 428, 20)
+        $idCur = GUICtrlCreateInput("", 16, $iY + 22, 428, 24, 0x0020)
+        $iY += 58
+    EndIf
+    GUICtrlCreateLabel("New password (8 to 256 characters):", 16, $iY, 428, 20)
+    Local $idNew = GUICtrlCreateInput("", 16, $iY + 22, 428, 24, 0x0020)
+    $iY += 58
+    GUICtrlCreateLabel("Confirm new password:", 16, $iY, 428, 20)
+    Local $idConfirm = GUICtrlCreateInput("", 16, $iY + 22, 428, 24, 0x0020)
+    $iY += 58
+    Local $idMessage = GUICtrlCreateLabel("", 16, $iY, 428, 36)
+    GUICtrlSetColor($idMessage, 0xA00000)
+    $iY += 42
+    Local $idApply = GUICtrlCreateButton("Set / Change", 16, $iY, 120, 30)
+    Local $idRemove = -1
+    If $bProtected Then $idRemove = GUICtrlCreateButton("Remove password", 144, $iY, 130, 30)
+    Local $idCancel = GUICtrlCreateButton("Cancel", 354, $iY, 90, 30)
+    GUICtrlSetState($idApply, $GUI_DEFBUTTON)
+
+    GUISetState(@SW_SHOW, $hDlg)
+    WinActivate($hDlg)
+
+    Local $bChanged = False, $bClose = False, $sDoneText = ""
+
+    While Not $bClose
+        Local $iDlgMsg = GUIGetMsg()
+        Switch $iDlgMsg
+            Case $GUI_EVENT_CLOSE, $idCancel
+                $bClose = True
+            Case $idApply
+                Local $sCur = $bProtected ? GUICtrlRead($idCur) : ""
+                Local $sNew = GUICtrlRead($idNew)
+                Local $sConfirm = GUICtrlRead($idConfirm)
+                If $sNew = "" Then
+                    GUICtrlSetData($idMessage, "Enter a new password (8 to 256 characters).")
+                    ContinueLoop
+                EndIf
+                If $sNew <> $sConfirm Then
+                    GUICtrlSetData($idMessage, "The new password and its confirmation do not match.")
+                    ContinueLoop
+                EndIf
+                If _TOTP_Store_SetPassword($g_sVaultFile, $sCur, $sNew) Then
+                    $bChanged = True
+                    $sDoneText = $bProtected ? "Master password changed." : "Master password set."
+                    $bClose = True
+                Else
+                    Local $iError = @error, $iExtended = @extended
+                    GUICtrlSetData($idMessage, _PasswordErrorText($iError, $iExtended))
+                EndIf
+                $sCur = ""
+                $sNew = ""
+                $sConfirm = ""
+            Case $idRemove
+                Local $sCur = GUICtrlRead($idCur)
+                If _TOTP_Store_SetPassword($g_sVaultFile, $sCur, "") Then
+                    $bChanged = True
+                    $sDoneText = "Master password removed."
+                    $bClose = True
+                Else
+                    Local $iError = @error, $iExtended = @extended
+                    GUICtrlSetData($idMessage, _PasswordErrorText($iError, $iExtended))
+                EndIf
+                $sCur = ""
+        EndSwitch
+        Sleep(15)
+    WEnd
+
+    GUIDelete($hDlg)
+    GUISetState(@SW_ENABLE, $g_hGUI)
+    WinActivate($g_hGUI)
+    $g_iLastActivity = TimerInit()
+
+    If $bChanged Then
+        _ApplyFilter(True)
+        _SetStatus($sDoneText, 4000)
+    EndIf
+EndFunc   ;==>_ManagePassword
+
+Func _PasswordErrorText($iError, $iExtended = 0)
+    Switch $iError
+        Case $TOTP_STORE_ERR_PARAMETER
+            If $iExtended = 2 Then Return "Password must be 8 to 256 printable characters."
+            Return "Invalid password input."
+        Case $TOTP_STORE_ERR_PASSWORD
+            Switch $iExtended
+                Case 2
+                    Return "Current password is incorrect."
+                Case 3
+                    Return "The vault is not password protected."
+                Case Else
+                    Return "The vault is locked."
+            EndSwitch
+        Case $TOTP_STORE_ERR_CRYPTO
+            Return "Password key derivation failed (error " & $iExtended & ")."
+        Case $TOTP_STORE_ERR_PROTECTION
+            Return "Could not re-encrypt the vault records."
+        Case Else
+            Return "Password update failed (@error = " & $iError & ", @extended = " & $iExtended & ")."
+    EndSwitch
+EndFunc   ;==>_PasswordErrorText

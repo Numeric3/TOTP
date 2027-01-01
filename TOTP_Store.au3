@@ -3,7 +3,7 @@
 
 ; #INDEX# ===================================================================
 ; Title .........: TOTP_Store
-; UDF Version ...: 2.2
+; UDF Version ...: 3.0
 ; AutoIt Version : 3.3.18.0
 ; Description ...: Persistent layer on top of TOTP.au3.
 ;                  Verifier      - enrollment, login check, anti-replay,
@@ -11,10 +11,14 @@
 ;                                  recovery codes.
 ;                  Authenticator - otpauth://totp/ import, account info,
 ;                                  code generation, otpauth URI export,
-;                                  JSON export and JSON import. The issuer
-;                                  is stored explicitly; legacy records
-;                                  without it still fall back to the label
-;                                  prefix.
+;                                  JSON export/import and Google
+;                                  Authenticator migration URI import. The
+;                                  issuer is stored explicitly; legacy
+;                                  records without it still fall back to
+;                                  the label prefix.
+;                  Vault         - atomic file replacement, cross-session
+;                                  mutex and optional master password
+;                                  (PBKDF2-HMAC-SHA256 + DPAPI entropy).
 ; Author ........: Numeric1
 ; Remarks .......: Each record is encrypted with Windows DPAPI: only the same
 ;                  Windows account on the same machine can read it. Run a
@@ -24,6 +28,8 @@
 ;                  Recovery codes: 10 one-time codes of 12 Base32 characters
 ;                  (60 bits), stored as a random salt and 128 SHA-256 rounds.
 ;                  Legacy v1.0 (unsalted) recovery hashes are still accepted.
+;                  Vault writes go to a temporary copy in the same folder and
+;                  replace the original only after the whole update succeeds.
 ; ===========================================================================
 
 ; #CURRENT# ==================================================================
@@ -40,15 +46,20 @@
 ; _TOTP_Auth_ExportURI             ($sFile, $sId)                  -> otpauth URI string
 ; _TOTP_Auth_ExportJSON            ($sFile)                        -> JSON string
 ; _TOTP_Auth_ImportJSON            ($sFile, $sJSON)                -> imported IDs array
+; _TOTP_Auth_ImportMigration       ($sFile, $sURI)                 -> imported IDs array
 ; _TOTP_Store_List                 ($sFile [, $sKind = ""])        -> account IDs array
 ; _TOTP_Store_Remove               ($sFile, $sId)                  -> True / False
+; _TOTP_Store_IsProtected          ($sFile)                        -> True / False
+; _TOTP_Store_Unlock               ($sFile, $sPassword)            -> True / False
+; _TOTP_Store_Lock                 ($sFile)                        -> True
+; _TOTP_Store_SetPassword          ($sFile, $sOld, $sNew)          -> True / False
 ; _TOTP_Store_SelfTest             ()                              -> True / False
 ; A False result with @error = 0 means "code rejected".
 ; The optional $iNow parameter of verifier functions is a clock override for
 ; tests and deterministic replay; production code must leave it at Default.
 ; ============================================================================
 
-Global Const $TOTP_STORE_VERSION = "2.2.0"
+Global Const $TOTP_STORE_VERSION = "3.0.0"
 
 Global Const $TOTP_STORE_ERR_PARAMETER = 1
 Global Const $TOTP_STORE_ERR_STORAGE = 2
@@ -58,12 +69,24 @@ Global Const $TOTP_STORE_ERR_EXISTS = 5
 Global Const $TOTP_STORE_ERR_LOCKED = 6 ; @extended = seconds to wait
 Global Const $TOTP_STORE_ERR_STATE = 7
 Global Const $TOTP_STORE_ERR_CRYPTO = 8
+Global Const $TOTP_STORE_ERR_PASSWORD = 9 ; @extended: 1 = required/locked, 2 = wrong, 3 = state
 
 Global Const $TOTP_STORE_MAX_FAILURES = 5
 Global Const $TOTP_STORE_LOCK_SECONDS = 300 ; doubles at each new lockout
 Global Const $TOTP_STORE_RECOVERY_COUNT = 10
 Global Const $TOTP_STORE_RECOVERY_LENGTH = 12 ; Base32 characters = 60 bits
 Global Const $TOTP_STORE_RECOVERY_ROUNDS = 128 ; iterated SHA-256 rounds
+
+Global Const $TOTP_STORE_META_SECTION = "totp-store:meta"
+Global Const $TOTP_STORE_META_VERSION = "1"
+Global Const $TOTP_STORE_KDF = "PBKDF2-HMAC-SHA256"
+Global Const $TOTP_STORE_PBKDF2_ITERATIONS = 210000
+Global Const $TOTP_STORE_PASSWORD_MIN = 8
+Global Const $TOTP_STORE_PASSWORD_MAX = 256
+
+; In-process cache of unlocked master-password keys, keyed by vault path.
+Global $g_aTOTPStoreCachePaths[0]
+Global $g_aTOTPStoreCacheKeys[0]
 
 ; #VERIFIER# =================================================================
 
@@ -158,14 +181,35 @@ Func _TOTP_Store_Remove($sFile, $sId)
     Local $hLock = __TOTP_Lock($sFile)
     If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
 
-    Local $bExisted = (IniRead($sFile, $sId, "data", "") <> "")
-    If $bExisted Then IniDelete($sFile, $sId)
-    Local $bGone = (IniRead($sFile, $sId, "data", "") = "")
+    __TOTP_GetEntropy($sFile)
+    If @error Then
+        Local $iErr = @error, $iExt = @extended
+        __TOTP_Unlock($hLock)
+        Return SetError($iErr, $iExt, False)
+    EndIf
 
+    Local $sTemp = __TOTP_CopyForUpdate($sFile)
+    If @error Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    EndIf
+
+    Local $bExisted = (IniRead($sTemp, $sId, "data", "") <> "")
+    If $bExisted Then IniDelete($sTemp, $sId)
+    Local $bGone = (IniRead($sTemp, $sId, "data", "") = "")
+
+    If Not $bExisted Or Not $bGone Then
+        FileDelete($sTemp)
+        __TOTP_Unlock($hLock)
+        If Not $bExisted Then Return SetError($TOTP_STORE_ERR_NOT_FOUND, 0, False)
+        Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    EndIf
+
+    __TOTP_Commit($sFile, $sTemp)
+    Local $iCommitErr = @error
     __TOTP_Unlock($hLock)
 
-    If Not $bExisted Then Return SetError($TOTP_STORE_ERR_NOT_FOUND, 0, False)
-    If Not $bGone Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    If $iCommitErr Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
     Return True
 EndFunc   ;==>_TOTP_Store_Remove
 
@@ -178,6 +222,8 @@ Func _TOTP_Store_List($sFile, $sKind = "")
             Return SetError($TOTP_STORE_ERR_PARAMETER, 0, 0)
 
     Local $aResult[0]
+    __TOTP_GetEntropy($sFile)
+    If @error Then Return SetError(@error, @extended, $aResult)
     Local $aNames = IniReadSectionNames($sFile)
     If @error Then Return SetError(0, 0, $aResult)
 
@@ -221,26 +267,33 @@ Func _TOTP_Auth_Import($sFile, $sId, $sURI)
 
     If $aParsed[0] <> "totp" Then Return SetError($TOTP_STORE_ERR_PARAMETER, 3, False)
 
-    Local $sRecord = "A|" & $aParsed[4] & "|" & $aParsed[5] & "|" & $aParsed[6] & "|" & _
-            $aParsed[7] & "|" & Hex(StringToBinary($aParsed[1], 4)) & "|" & _
-            Hex(StringToBinary($aParsed[2], 4))
+    Local $sRecord = __TOTP_RecordFromParsed($aParsed)
 
     Local $hLock = __TOTP_Lock($sFile)
     If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
-    Local $bResult = False, $iError = $TOTP_STORE_ERR_EXISTS
+
+    __TOTP_GetEntropy($sFile)
+    If @error Then
+        Local $iPwdErr = @error, $iPwdExt = @extended
+        __TOTP_Unlock($hLock)
+        Return SetError($iPwdErr, $iPwdExt, False)
+    EndIf
+
+    Local $bResult = False, $iError = $TOTP_STORE_ERR_EXISTS, $iErrorExt = 0
     If IniRead($sFile, $sId, "data", "") = "" Then
         $bResult = __TOTP_Save($sFile, $sId, $sRecord)
         $iError = @error
+        $iErrorExt = @extended
     EndIf
     __TOTP_Unlock($hLock)
-    Return SetError($iError, 0, $bResult)
+    Return SetError($iError, $iErrorExt, $bResult)
 EndFunc   ;==>_TOTP_Auth_Import
 
 ; Generates the current code. @extended = seconds left before it expires.
 Func _TOTP_Auth_GetCode($sFile, $sId)
     If Not __TOTP_IsId($sId) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 0, "")
     Local $aRec = __TOTP_Load($sFile, $sId, "A", 7)
-    If @error Then Return SetError(@error, 0, "")
+    If @error Then Return SetError(@error, @extended, "")
 
     Local $iNow = __TOTP_GetUnixTime()
     If @error Then Return SetError($TOTP_STORE_ERR_STATE, 0, "")
@@ -262,7 +315,7 @@ EndFunc   ;==>_TOTP_Auth_GetCode
 Func _TOTP_Auth_GetInfo($sFile, $sId)
     If Not __TOTP_IsId($sId) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 0, 0)
     Local $aRec = __TOTP_Load($sFile, $sId, "A", 7)
-    If @error Then Return SetError(@error, 0, 0)
+    If @error Then Return SetError(@error, @extended, 0)
 
     Local $sLabel = ""
     If $aRec[5] <> "" Then $sLabel = BinaryToString(Binary("0x" & $aRec[5]), 4)
@@ -299,7 +352,7 @@ EndFunc   ;==>_TOTP_Auth_GetInfo
 Func _TOTP_Auth_ExportURI($sFile, $sId)
     If Not __TOTP_IsId($sId) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 0, "")
     Local $aRec = __TOTP_Load($sFile, $sId, "A", 7)
-    If @error Then Return SetError(@error, 0, "")
+    If @error Then Return SetError(@error, @extended, "")
 
     Local $sLabel = ""
     If $aRec[5] <> "" Then $sLabel = BinaryToString(Binary("0x" & $aRec[5]), 4)
@@ -427,20 +480,330 @@ Func _TOTP_Auth_ImportJSON($sFile, $sJSON)
     EndIf
 
     Local $aImported[0], $iSkipped = 0
+    If UBound($aIds) = 0 Then Return SetError(0, 0, $aImported)
 
+    Local $hLock = __TOTP_Lock($sFile)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+
+    Local $bEntropy = __TOTP_GetEntropy($sFile)
+    If @error Then
+        Local $iPwdErr = @error, $iPwdExt = @extended
+        __TOTP_Unlock($hLock)
+        Return SetError($iPwdErr, $iPwdExt, 0)
+    EndIf
+
+    Local $sTemp = __TOTP_CopyForUpdate($sFile)
+    If @error Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+    EndIf
+
+    Local $iWriteErr = 0
     For $i = 0 To UBound($aIds) - 1
-        If _TOTP_Auth_Import($sFile, $aIds[$i], $aURIs[$i]) Then
-            ReDim $aImported[UBound($aImported) + 1]
-            $aImported[UBound($aImported) - 1] = $aIds[$i]
-        Else
-            Local $iError = @error
-            If $iError <> $TOTP_STORE_ERR_EXISTS Then Return SetError($iError, 0, 0)
+        If IniRead($sTemp, $aIds[$i], "data", "") <> "" Then
             $iSkipped += 1
+            ContinueLoop
+        EndIf
+
+        Local $aParsed = _TOTP_ParseProvisioningURI($aURIs[$i])
+        If @error Or $aParsed[0] <> "totp" Then
+            $iWriteErr = $TOTP_STORE_ERR_PARAMETER
+            ExitLoop
+        EndIf
+
+        Local $sRecord = __TOTP_RecordFromParsed($aParsed)
+        Local $bCipher = __TOTP_DPAPI(StringToBinary(StringLower($aIds[$i]) & "#" & $sRecord, 4), True, $bEntropy)
+        If @error Then
+            $iWriteErr = $TOTP_STORE_ERR_PROTECTION
+            ExitLoop
+        EndIf
+        If Not IniWrite($sTemp, $aIds[$i], "data", Hex($bCipher)) Then
+            $iWriteErr = $TOTP_STORE_ERR_STORAGE
+            ExitLoop
+        EndIf
+
+        ReDim $aImported[UBound($aImported) + 1]
+        $aImported[UBound($aImported) - 1] = $aIds[$i]
+    Next
+
+    If $iWriteErr Then
+        FileDelete($sTemp)
+        __TOTP_Unlock($hLock)
+        Return SetError($iWriteErr, 0, 0)
+    EndIf
+
+    If UBound($aImported) = 0 Then
+        FileDelete($sTemp)
+    Else
+        __TOTP_Commit($sFile, $sTemp)
+        If @error Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+        EndIf
+    EndIf
+
+    __TOTP_Unlock($hLock)
+    Return SetError(0, $iSkipped, $aImported)
+EndFunc   ;==>_TOTP_Auth_ImportJSON
+
+; Imports a Google Authenticator migration URI
+;   otpauth-migration://offline?data=<Base64 protobuf>
+; Every entry is validated before the first write; the whole batch is written
+; through one atomic vault replacement. Only TOTP entries with SHA1, SHA256
+; or SHA512 and 6 or 8 digits are accepted. Period is fixed at 30 seconds
+; (the migration format has no period field).
+; Generated vault IDs are derived from the entry label. Existing accounts
+; with the same ID and identical configuration are skipped and counted in
+; @extended; other ID collisions get a -2, -3... suffix.
+; Returns a 0-based array of imported account IDs.
+; Failure: 0 and @error / @extended:
+;   $TOTP_STORE_ERR_PARAMETER - 1 malformed migration URI, 2 malformed
+;                              Base64/protobuf payload or no entries,
+;                              3 unprotected entry (HOTP, bad algorithm,
+;                              digits, secret or label), 4 ID space exhausted
+;   $TOTP_STORE_ERR_PASSWORD  - vault is locked or password required
+;   storage/protection/crypto errors are propagated.
+Func _TOTP_Auth_ImportMigration($sFile, $sMigrationURI)
+    If Not IsString($sFile) Or StringStripWS($sFile, 3) = "" Or Not IsString($sMigrationURI) Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 1, 0)
+
+    Local $aEntries = __TOTP_ParseMigrationURI($sMigrationURI)
+    If @error Then Return SetError(@error, @extended, 0)
+
+    Local $hLock = __TOTP_Lock($sFile)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+
+    Local $bEntropy = __TOTP_GetEntropy($sFile)
+    If @error Then
+        Local $iErr = @error, $iExt = @extended
+        __TOTP_Unlock($hLock)
+        Return SetError($iErr, $iExt, 0)
+    EndIf
+
+    Local $sUsed = "|"
+    Local $aNames = IniReadSectionNames($sFile)
+    If IsArray($aNames) Then
+        For $i = 1 To $aNames[0]
+            Local $sExistingName = $aNames[$i]
+            If $sExistingName <> "" Then $sUsed &= StringLower($sExistingName) & "|"
+        Next
+    EndIf
+
+    Local $aNewIds[0], $aNewData[0], $iSkipped = 0
+
+    For $i = 0 To UBound($aEntries) - 1
+
+        Local $aEntry[5]
+        For $j = 0 To 4
+            $aEntry[$j] = $aEntries[$i][$j]
+        Next
+        Local $bDuplicate = False
+        Local $sId = __TOTP_MigrationResolveId($sFile, $aEntry, $sUsed, $bDuplicate)
+        If @error Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 4, 0)
+        EndIf
+        If $bDuplicate Then
+            $iSkipped += 1
+            ContinueLoop
+        EndIf
+
+        $sUsed &= StringLower($sId) & "|"
+
+        Local $sRecord = "A|" & $aEntry[0] & "|" & $aEntry[3] & "|30|" & $aEntry[4] & "|" & _
+                Hex(StringToBinary($aEntry[1], 4)) & "|" & Hex(StringToBinary($aEntry[2], 4))
+        Local $bCipher = __TOTP_DPAPI(StringToBinary(StringLower($sId) & "#" & $sRecord, 4), True, $bEntropy)
+        If @error Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_PROTECTION, 0, 0)
+        EndIf
+
+        ReDim $aNewIds[UBound($aNewIds) + 1]
+        $aNewIds[UBound($aNewIds) - 1] = $sId
+        ReDim $aNewData[UBound($aNewData) + 1]
+        $aNewData[UBound($aNewData) - 1] = Hex($bCipher)
+
+    Next
+
+    If UBound($aNewIds) = 0 Then
+        __TOTP_Unlock($hLock)
+        Return SetError(0, $iSkipped, $aNewIds)
+    EndIf
+
+    Local $sTemp = __TOTP_CopyForUpdate($sFile)
+    If @error Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+    EndIf
+
+    For $i = 0 To UBound($aNewIds) - 1
+        If Not IniWrite($sTemp, $aNewIds[$i], "data", $aNewData[$i]) Then
+            FileDelete($sTemp)
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
         EndIf
     Next
 
-    Return SetError(0, $iSkipped, $aImported)
-EndFunc   ;==>_TOTP_Auth_ImportJSON
+    __TOTP_Commit($sFile, $sTemp)
+    If @error Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+    EndIf
+
+    __TOTP_Unlock($hLock)
+    Return SetError(0, $iSkipped, $aNewIds)
+EndFunc   ;==>_TOTP_Auth_ImportMigration
+
+; #PASSWORD# =================================================================
+
+; Returns True when the vault carries a master-password metadata section.
+; A malformed metadata section still counts as protected and sets @error.
+Func _TOTP_Store_IsProtected($sFile)
+    If Not IsString($sFile) Or StringStripWS($sFile, 3) = "" Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 0, False)
+    Local $aMeta = __TOTP_ReadMeta($sFile)
+    If @error Then Return SetError(@error, @extended, True)
+    Return IsArray($aMeta)
+EndFunc   ;==>_TOTP_Store_IsProtected
+
+; Verifies the master password and caches its derived key for this process.
+; An unprotected vault succeeds with an empty password. Already unlocked
+; vaults stay unlocked if a wrong password is supplied.
+; Failure: False and @error / @extended:
+;   $TOTP_STORE_ERR_PARAMETER - invalid argument
+;   $TOTP_STORE_ERR_STORAGE   - malformed vault metadata
+;   $TOTP_STORE_ERR_CRYPTO    - PBKDF2/hash failure
+;   $TOTP_STORE_ERR_PASSWORD  - 2 wrong password, 3 vault not protected
+Func _TOTP_Store_Unlock($sFile, $sPassword)
+    If Not IsString($sFile) Or StringStripWS($sFile, 3) = "" Or Not IsString($sPassword) Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 0, False)
+
+    Local $hLock = __TOTP_Lock($sFile)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+
+    Local $aMeta = __TOTP_ReadMeta($sFile)
+    If @error Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    EndIf
+
+    If Not IsArray($aMeta) Then
+        __TOTP_Unlock($hLock)
+        If $sPassword <> "" Then Return SetError($TOTP_STORE_ERR_PASSWORD, 3, False)
+        Return True
+    EndIf
+
+    If $sPassword = "" Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_PASSWORD, 2, False)
+    EndIf
+
+    Local $bKey = __TOTP_DeriveKey($sPassword, $aMeta[1], $aMeta[0])
+    If @error Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_CRYPTO, @error, False)
+    EndIf
+
+    If Not __TOTP_CheckKey($bKey, $aMeta) Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_PASSWORD, 2, False)
+    EndIf
+
+    __TOTP_CacheSet($sFile, $bKey)
+    __TOTP_Unlock($hLock)
+    Return SetError(0, 0, True)
+EndFunc   ;==>_TOTP_Store_Unlock
+
+; Forgets the cached master-password key of this process for $sFile.
+Func _TOTP_Store_Lock($sFile)
+    If Not IsString($sFile) Or StringStripWS($sFile, 3) = "" Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 0, False)
+    __TOTP_CacheClear($sFile)
+    Return True
+EndFunc   ;==>_TOTP_Store_Lock
+
+; Sets, changes or removes the vault master password.
+;   Set:    current = "", new = password (8-256 chars)
+;   Change: current = old password, new = new password
+;   Remove: current = old password, new = ""
+; Every record is re-encrypted through DPAPI entropy and the file is replaced
+; atomically. On success the new key is cached (or the cache cleared when the
+; password is removed).
+; Failure: False and @error / @extended:
+;   $TOTP_STORE_ERR_PARAMETER - 1 invalid argument, 2 invalid new password
+;                              (policy or empty while unprotected)
+;   $TOTP_STORE_ERR_PASSWORD  - 2 wrong current password, 3 state mismatch
+;   $TOTP_STORE_ERR_STORAGE / PROTECTION / CRYPTO propagated.
+Func _TOTP_Store_SetPassword($sFile, $sCurrentPassword, $sNewPassword)
+    If Not IsString($sFile) Or StringStripWS($sFile, 3) = "" Or _
+            Not IsString($sCurrentPassword) Or Not IsString($sNewPassword) Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 1, False)
+
+    If $sNewPassword <> "" And Not __TOTP_IsValidPassword($sNewPassword) Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 2, False)
+
+    Local $hLock = __TOTP_Lock($sFile)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+
+    Local $aMeta = __TOTP_ReadMeta($sFile)
+    If @error Then
+        __TOTP_Unlock($hLock)
+        Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    EndIf
+
+    Local $bWasProtected = IsArray($aMeta)
+    Local $bOldKey = Binary("")
+
+    If $bWasProtected Then
+        If $sCurrentPassword = "" Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_PASSWORD, 2, False)
+        EndIf
+        $bOldKey = __TOTP_DeriveKey($sCurrentPassword, $aMeta[1], $aMeta[0])
+        If @error Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_CRYPTO, @error, False)
+        EndIf
+        If Not __TOTP_CheckKey($bOldKey, $aMeta) Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_PASSWORD, 2, False)
+        EndIf
+    Else
+        If $sCurrentPassword <> "" Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_PASSWORD, 3, False)
+        EndIf
+        If $sNewPassword = "" Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 2, False)
+        EndIf
+    EndIf
+
+    Local $bNewKey = Binary(""), $aNewMeta[3]
+    If $sNewPassword <> "" Then
+        $bNewKey = __TOTP_CreatePasswordKey($sNewPassword, $aNewMeta)
+        If @error Then
+            __TOTP_Unlock($hLock)
+            Return SetError($TOTP_STORE_ERR_CRYPTO, @error, False)
+        EndIf
+    EndIf
+
+    __TOTP_RekeyVault($sFile, $bOldKey, $bNewKey, ($sNewPassword <> ""), $aNewMeta)
+    If @error Then
+        Local $iErr = @error, $iExt = @extended
+        __TOTP_Unlock($hLock)
+        Return SetError($iErr, $iExt, False)
+    EndIf
+
+    If $sNewPassword <> "" Then
+        __TOTP_CacheSet($sFile, $bNewKey)
+    Else
+        __TOTP_CacheClear($sFile)
+    EndIf
+
+    __TOTP_Unlock($hLock)
+    Return SetError(0, 0, True)
+EndFunc   ;==>_TOTP_Store_SetPassword
 
 ; #INTERNAL_USE_ONLY# ========================================================
 
@@ -462,7 +825,7 @@ Func __TOTP_Enroll($sFile, $sId, $sIssuer)
     If @error Then Return SetError($TOTP_STORE_ERR_PARAMETER, @error, "")
 
     __TOTP_Save($sFile, $sId, "V|" & $sSecret & "|-1|0|0|0|")
-    If @error Then Return SetError(@error, 0, "")
+    If @error Then Return SetError(@error, @extended, "")
 
     Return $sURI
 EndFunc   ;==>__TOTP_Enroll
@@ -479,7 +842,7 @@ Func __TOTP_Check($sFile, $sId, $sCode, $iNow, $bActive)
 
     If Not $bValid Then
         __TOTP_Fail($sFile, $sId, $aRec, $iNow)
-        Return SetError(@error, 0, False)
+        Return SetError(@error, @extended, False)
     EndIf
 
     ; Anti-replay: a time step is accepted only once.
@@ -493,11 +856,11 @@ Func __TOTP_Check($sFile, $sId, $sCode, $iNow, $bActive)
     If Not $bActive Then
         $aRec[5] = "1"
         $aCodes = __TOTP_NewRecovery($sId, $aRec)
-        If @error Then Return SetError(@error, 0, False)
+        If @error Then Return SetError(@error, @extended, False)
     EndIf
 
     __TOTP_Save($sFile, $sId, __TOTP_Join($aRec))
-    If @error Then Return SetError(@error, 0, False)
+    If @error Then Return SetError(@error, @extended, False)
 
     If $bActive Then Return SetError(0, 0, True)
     Return SetError(0, 0, $aCodes)
@@ -543,7 +906,7 @@ Func __TOTP_Recover($sFile, $sId, $sCode, $iNow)
 
     If $iMatch < 0 Then
         __TOTP_Fail($sFile, $sId, $aRec, $iNow)
-        Return SetError(@error, 0, False)
+        Return SetError(@error, @extended, False)
     EndIf
 
     ; Remove the consumed code and clear the failure state.
@@ -556,17 +919,17 @@ Func __TOTP_Recover($sFile, $sId, $sCode, $iNow)
     $aRec[4] = 0
 
     __TOTP_Save($sFile, $sId, __TOTP_Join($aRec))
-    If @error Then Return SetError(@error, 0, False)
+    If @error Then Return SetError(@error, @extended, False)
 
     Return SetError(0, 0, True)
 EndFunc   ;==>__TOTP_Recover
 
 Func __TOTP_Status($sFile, $sId, $iNow)
     Local $aRec = __TOTP_Load($sFile, $sId, "V", 7)
-    If @error Then Return SetError(@error, 0, 0)
+    If @error Then Return SetError(@error, @extended, 0)
 
     $iNow = __TOTP_NormalizeTime($iNow)
-    If @error Then Return SetError(@error, 0, 0)
+    If @error Then Return SetError(@error, @extended, 0)
 
     Local $aResult[6]
     $aResult[0] = ($aRec[5] = "1") ? "active" : "pending"
@@ -581,13 +944,13 @@ EndFunc   ;==>__TOTP_Status
 
 Func __TOTP_UnlockRecord($sFile, $sId)
     Local $aRec = __TOTP_Load($sFile, $sId, "V", 7)
-    If @error Then Return SetError(@error, 0, False)
+    If @error Then Return SetError(@error, @extended, False)
 
     $aRec[3] = 0
     $aRec[4] = 0
 
     __TOTP_Save($sFile, $sId, __TOTP_Join($aRec))
-    If @error Then Return SetError(@error, 0, False)
+    If @error Then Return SetError(@error, @extended, False)
 
     Return SetError(0, 0, True)
 EndFunc   ;==>__TOTP_UnlockRecord
@@ -599,13 +962,13 @@ Func __TOTP_Regenerate($sFile, $sId, $sCode, $iNow)
     If Not $bOk Then Return SetError(0, 0, False)
 
     Local $aRec = __TOTP_Load($sFile, $sId, "V", 7)
-    If @error Then Return SetError(@error, 0, False)
+    If @error Then Return SetError(@error, @extended, False)
 
     Local $aCodes = __TOTP_NewRecovery($sId, $aRec)
-    If @error Then Return SetError(@error, 0, False)
+    If @error Then Return SetError(@error, @extended, False)
 
     __TOTP_Save($sFile, $sId, __TOTP_Join($aRec))
-    If @error Then Return SetError(@error, 0, False)
+    If @error Then Return SetError(@error, @extended, False)
 
     Return SetError(0, 0, $aCodes)
 EndFunc   ;==>__TOTP_Regenerate
@@ -648,12 +1011,12 @@ EndFunc   ;==>__TOTP_CountRecovery
 ; Loads a verifier record and checks state and lockout. @extended = current time.
 Func __TOTP_Open($sFile, $sId, $iNow, $bActive)
     Local $aRec = __TOTP_Load($sFile, $sId, "V", 7)
-    If @error Then Return SetError(@error, 0, 0)
+    If @error Then Return SetError(@error, @extended, 0)
 
     If ($aRec[5] = "1") <> $bActive Then Return SetError($TOTP_STORE_ERR_STATE, 0, 0)
 
     $iNow = __TOTP_NormalizeTime($iNow)
-    If @error Then Return SetError(@error, 0, 0)
+    If @error Then Return SetError(@error, @extended, 0)
 
     If $iNow < Number($aRec[4]) Then Return SetError($TOTP_STORE_ERR_LOCKED, Number($aRec[4]) - $iNow, 0)
 
@@ -685,7 +1048,7 @@ Func __TOTP_Fail($sFile, $sId, $aRec, $iNow)
     EndIf
 
     __TOTP_Save($sFile, $sId, __TOTP_Join($aRec))
-    Return SetError(@error, 0, 0)
+    Return SetError(@error, @extended, 0)
 EndFunc   ;==>__TOTP_Fail
 
 Func __TOTP_Join(Const ByRef $aRec)
@@ -720,10 +1083,13 @@ EndFunc   ;==>__TOTP_HashRecovery
 Func __TOTP_Load($sFile, $sId, $sKind, $iFields)
     If Not __TOTP_IsId($sId) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 0, 0)
 
+    Local $bEntropy = __TOTP_GetEntropy($sFile)
+    If @error Then Return SetError(@error, @extended, 0)
+
     Local $sData = IniRead($sFile, $sId, "data", "")
     If $sData = "" Then Return SetError($TOTP_STORE_ERR_NOT_FOUND, 0, 0)
 
-    Local $bPlain = __TOTP_DPAPI(Binary("0x" & $sData), False)
+    Local $bPlain = __TOTP_DPAPI(Binary("0x" & $sData), False, $bEntropy)
     If @error Then Return SetError($TOTP_STORE_ERR_PROTECTION, 0, 0)
 
     ; The ID is stored inside the record so that records cannot be swapped.
@@ -745,15 +1111,27 @@ Func __TOTP_Load($sFile, $sId, $sKind, $iFields)
 EndFunc   ;==>__TOTP_Load
 
 Func __TOTP_Save($sFile, $sId, $sRecord)
-    Local $bCipher = __TOTP_DPAPI(StringToBinary(StringLower($sId) & "#" & $sRecord, 4), True)
+    Local $bEntropy = __TOTP_GetEntropy($sFile)
+    If @error Then Return SetError(@error, @extended, False)
+
+    Local $bCipher = __TOTP_DPAPI(StringToBinary(StringLower($sId) & "#" & $sRecord, 4), True, $bEntropy)
     If @error Then Return SetError($TOTP_STORE_ERR_PROTECTION, 0, False)
 
-    If Not IniWrite($sFile, $sId, "data", Hex($bCipher)) Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    Local $sTemp = __TOTP_CopyForUpdate($sFile)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+
+    If Not IniWrite($sTemp, $sId, "data", Hex($bCipher)) Then
+        FileDelete($sTemp)
+        Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    EndIf
+
+    __TOTP_Commit($sFile, $sTemp)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
 
     Return True
 EndFunc   ;==>__TOTP_Save
 
-Func __TOTP_DPAPI($bInput, $bProtect)
+Func __TOTP_DPAPI($bInput, $bProtect, $bEntropy = 0)
     If Not IsBinary($bInput) Or BinaryLen($bInput) = 0 Then Return SetError(1, 0, 0)
 
     Local $tData = DllStructCreate("byte[" & BinaryLen($bInput) & "]")
@@ -764,10 +1142,20 @@ Func __TOTP_DPAPI($bInput, $bProtect)
     $tIn.Size = BinaryLen($bInput)
     $tIn.Data = DllStructGetPtr($tData)
 
+    Local $tEntropy = 0, $tEntropyData = 0, $pEntropy = 0
+    If IsBinary($bEntropy) And BinaryLen($bEntropy) > 0 Then
+        $tEntropyData = DllStructCreate("byte[" & BinaryLen($bEntropy) & "]")
+        DllStructSetData($tEntropyData, 1, $bEntropy)
+        $tEntropy = DllStructCreate("dword Size;ptr Data")
+        $tEntropy.Size = BinaryLen($bEntropy)
+        $tEntropy.Data = DllStructGetPtr($tEntropyData)
+        $pEntropy = DllStructGetPtr($tEntropy)
+    EndIf
+
     Local $sFunction = $bProtect ? "CryptProtectData" : "CryptUnprotectData"
     ; 1 = CRYPTPROTECT_UI_FORBIDDEN
-    Local $aCall = DllCall("crypt32.dll", "bool", $sFunction, "struct*", $tIn, "ptr", 0, "ptr", 0, _
-            "ptr", 0, "ptr", 0, "dword", 1, "struct*", $tOut)
+    Local $aCall = DllCall("crypt32.dll", "bool", $sFunction, "struct*", $tIn, "ptr", 0, _
+            "ptr", $pEntropy, "ptr", 0, "ptr", 0, "dword", 1, "struct*", $tOut)
     If @error Then Return SetError(1, 0, 0)
     If Not $aCall[0] Then Return SetError(2, 0, 0)
 
@@ -778,10 +1166,10 @@ Func __TOTP_DPAPI($bInput, $bProtect)
     Return $bResult
 EndFunc   ;==>__TOTP_DPAPI
 
-; Serializes read-modify-write operations on one vault file between processes
-; of the same session. The mutex name is derived from the normalized file path
-; and lives in the session-local namespace, so unrelated vaults never block
-; each other and another user cannot squat the name.
+; Serializes read-modify-write operations on one vault file across processes
+; and Windows sessions of the same user. The mutex name is derived from the
+; user name and normalized file path in the Global namespace, so unrelated
+; vaults and other users' vaults do not block each other.
 Func __TOTP_Lock($sFile)
     Local $sName = __TOTP_LockName($sFile)
 
@@ -798,18 +1186,642 @@ Func __TOTP_Lock($sFile)
 EndFunc   ;==>__TOTP_Lock
 
 Func __TOTP_LockName($sFile)
+    Local $sPath = __TOTP_NormalizePath($sFile)
+    Local $sKey = StringLower(@UserName) & "|" & $sPath
+    Local $bHash = _Crypt_HashData(StringToBinary($sKey, 4), $CALG_SHA_256)
+    If @error Then Return "Global\TOTP_Store"
+    Return "Global\TOTP_Store_" & StringLeft(Hex($bHash), 32)
+EndFunc   ;==>__TOTP_LockName
+
+Func __TOTP_NormalizePath($sFile)
     Local $sPath = StringStripWS($sFile, 3)
     If Not StringRegExp($sPath, "^(?i)([a-z]:\\|\\\\)") Then $sPath = @WorkingDir & "\" & $sPath
-    $sPath = StringLower(StringReplace($sPath, "/", "\"))
-    Local $bHash = _Crypt_HashData(StringToBinary($sPath, 4), $CALG_SHA_256)
-    If @error Then Return "Local\TOTP_Store"
-    Return "Local\TOTP_Store_" & StringLeft(Hex($bHash), 32)
-EndFunc   ;==>__TOTP_LockName
+    Return StringLower(StringReplace($sPath, "/", "\"))
+EndFunc   ;==>__TOTP_NormalizePath
 
 Func __TOTP_Unlock($hMutex)
     DllCall("kernel32.dll", "bool", "ReleaseMutex", "handle", $hMutex)
     DllCall("kernel32.dll", "bool", "CloseHandle", "handle", $hMutex)
 EndFunc   ;==>__TOTP_Unlock
+
+Func __TOTP_RecordFromParsed(Const ByRef $aParsed)
+    Return "A|" & $aParsed[4] & "|" & $aParsed[5] & "|" & $aParsed[6] & "|" & _
+            $aParsed[7] & "|" & Hex(StringToBinary($aParsed[1], 4)) & "|" & _
+            Hex(StringToBinary($aParsed[2], 4))
+EndFunc   ;==>__TOTP_RecordFromParsed
+
+Func __TOTP_CopyForUpdate($sFile)
+    Local $sTemp = $sFile & ".tmp." & @AutoItPID & "." & Random(100000000, 999999999, 1)
+    If FileExists($sTemp) Then FileDelete($sTemp)
+    If FileExists($sFile) Then
+        Local $bCopied = False
+        For $i = 1 To 10
+            If FileCopy($sFile, $sTemp, 1) Then
+                $bCopied = True
+                ExitLoop
+            EndIf
+            Sleep(20)
+        Next
+        If Not $bCopied Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, "")
+    EndIf
+    Return SetError(0, 0, $sTemp)
+EndFunc   ;==>__TOTP_CopyForUpdate
+
+Func __TOTP_Commit($sFile, $sTemp)
+    For $i = 1 To 10
+        Local $aCall = DllCall("kernel32.dll", "bool", "MoveFileExW", "wstr", $sTemp, "wstr", $sFile, "dword", 0x9)
+        If Not @error And $aCall[0] Then Return SetError(0, 0, True)
+        Sleep(20)
+    Next
+    FileDelete($sTemp)
+    Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+EndFunc   ;==>__TOTP_Commit
+
+Func __TOTP_IsValidPassword($sPassword)
+    If Not IsString($sPassword) Then Return False
+    Local $iLen = StringLen($sPassword)
+    If $iLen < $TOTP_STORE_PASSWORD_MIN Or $iLen > $TOTP_STORE_PASSWORD_MAX Then Return False
+    If StringRegExp($sPassword, "[\x00-\x1F\x7F]") Then Return False
+    Return True
+EndFunc   ;==>__TOTP_IsValidPassword
+
+Func __TOTP_ReadMeta($sFile)
+    Local $aSection = IniReadSection($sFile, $TOTP_STORE_META_SECTION)
+    If @error Or Not IsArray($aSection) Then Return SetError(0, 0, 0)
+
+    Local $sVersion = IniRead($sFile, $TOTP_STORE_META_SECTION, "version", "")
+    Local $sKdf = IniRead($sFile, $TOTP_STORE_META_SECTION, "kdf", "")
+    Local $sIterations = IniRead($sFile, $TOTP_STORE_META_SECTION, "iterations", "")
+    Local $sSalt = IniRead($sFile, $TOTP_STORE_META_SECTION, "salt", "")
+    Local $sVerifier = IniRead($sFile, $TOTP_STORE_META_SECTION, "verifier", "")
+
+    If $sVersion <> $TOTP_STORE_META_VERSION Or $sKdf <> $TOTP_STORE_KDF Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+    If Not StringRegExp($sIterations, "^\d{1,9}\z") Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+    If Not StringRegExp($sSalt, "^[0-9A-Fa-f]{32}\z") Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+    If Not StringRegExp($sVerifier, "^[0-9A-Fa-f]{64}\z") Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+
+    Local $iIterations = Int(Number($sIterations))
+    If $iIterations < 1000 Or $iIterations > 10000000 Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, 0)
+
+    Local $aMeta[3]
+    $aMeta[0] = $iIterations
+    $aMeta[1] = Binary("0x" & $sSalt)
+    $aMeta[2] = Binary("0x" & $sVerifier)
+    Return SetError(0, 0, $aMeta)
+EndFunc   ;==>__TOTP_ReadMeta
+
+Func __TOTP_DeriveKey($sPassword, $bSalt, $iIterations)
+    If Not IsString($sPassword) Or $sPassword = "" Then Return SetError(1, 0, Binary(""))
+    If Not IsBinary($bSalt) Or BinaryLen($bSalt) = 0 Then Return SetError(1, 0, Binary(""))
+    If Not IsInt($iIterations) Or $iIterations < 1 Then Return SetError(1, 0, Binary(""))
+
+    Local $aOpen = DllCall("bcrypt.dll", "long", "BCryptOpenAlgorithmProvider", _
+            "handle*", 0, "wstr", "SHA256", "ptr", 0, "dword", 0x8)
+    If @error Or $aOpen[0] <> 0 Then Return SetError(2, 0, Binary(""))
+    Local $hAlg = $aOpen[1]
+
+    Local $bPassword = StringToBinary($sPassword, 4)
+    Local $tPassword = DllStructCreate("byte[" & BinaryLen($bPassword) & "]")
+    DllStructSetData($tPassword, 1, $bPassword)
+    Local $tSalt = DllStructCreate("byte[" & BinaryLen($bSalt) & "]")
+    DllStructSetData($tSalt, 1, $bSalt)
+    Local $tOut = DllStructCreate("byte[32]")
+
+    Local $aCall = DllCall("bcrypt.dll", "long", "BCryptDeriveKeyPBKDF2", _
+            "handle", $hAlg, _
+            "ptr", DllStructGetPtr($tPassword), "ulong", BinaryLen($bPassword), _
+            "ptr", DllStructGetPtr($tSalt), "ulong", BinaryLen($bSalt), _
+            "uint64", $iIterations, _
+            "ptr", DllStructGetPtr($tOut), "ulong", 32, "ulong", 0)
+    Local $iCallErr = @error
+    Local $iStatus = ($iCallErr ? -1 : $aCall[0])
+    DllCall("bcrypt.dll", "long", "BCryptCloseAlgorithmProvider", "handle", $hAlg, "ulong", 0)
+
+    If $iCallErr Or $iStatus <> 0 Then Return SetError(3, $iCallErr, Binary(""))
+    Return SetError(0, 0, DllStructGetData($tOut, 1))
+EndFunc   ;==>__TOTP_DeriveKey
+
+Func __TOTP_MakeVerifier($bKey, $bSalt)
+    Local $sData = Hex($bKey) & Hex($bSalt) & Hex(StringToBinary("TOTP_Store_MasterPassword_v1", 4))
+    Local $bHash = _Crypt_HashData(Binary("0x" & $sData), $CALG_SHA_256)
+    If @error Then Return SetError(1, 0, Binary(""))
+    Return SetError(0, 0, $bHash)
+EndFunc   ;==>__TOTP_MakeVerifier
+
+Func __TOTP_CheckKey($bKey, Const ByRef $aMeta)
+    Local $bVerifier = __TOTP_MakeVerifier($bKey, $aMeta[1])
+    If @error Then Return False
+    Return _TOTP_Equals(Hex($bVerifier), Hex($aMeta[2]))
+EndFunc   ;==>__TOTP_CheckKey
+
+Func __TOTP_CreatePasswordKey($sPassword, ByRef $aMeta)
+    Local $sRandom = _TOTP_GenerateSecret(16)
+    If @error Then Return SetError(1, 0, Binary(""))
+    Local $bSalt = __TOTP_Base32Decode($sRandom)
+    If @error Or BinaryLen($bSalt) <> 16 Then Return SetError(2, 0, Binary(""))
+
+    Local $bKey = __TOTP_DeriveKey($sPassword, $bSalt, $TOTP_STORE_PBKDF2_ITERATIONS)
+    If @error Then Return SetError(@error, @extended, Binary(""))
+
+    Local $bVerifier = __TOTP_MakeVerifier($bKey, $bSalt)
+    If @error Then Return SetError(4, 0, Binary(""))
+
+    $aMeta[0] = $TOTP_STORE_PBKDF2_ITERATIONS
+    $aMeta[1] = $bSalt
+    $aMeta[2] = $bVerifier
+    Return SetError(0, 0, $bKey)
+EndFunc   ;==>__TOTP_CreatePasswordKey
+
+Func __TOTP_WriteMeta($sFile, Const ByRef $aMeta)
+    If Not IniWrite($sFile, $TOTP_STORE_META_SECTION, "version", $TOTP_STORE_META_VERSION) Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    If Not IniWrite($sFile, $TOTP_STORE_META_SECTION, "kdf", $TOTP_STORE_KDF) Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    If Not IniWrite($sFile, $TOTP_STORE_META_SECTION, "iterations", String($aMeta[0])) Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    If Not IniWrite($sFile, $TOTP_STORE_META_SECTION, "salt", Hex($aMeta[1])) Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    If Not IniWrite($sFile, $TOTP_STORE_META_SECTION, "verifier", Hex($aMeta[2])) Then _
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    Return SetError(0, 0, True)
+EndFunc   ;==>__TOTP_WriteMeta
+
+Func __TOTP_CacheSet($sFile, $bKey)
+    Local $sPath = __TOTP_NormalizePath($sFile)
+    For $i = 0 To UBound($g_aTOTPStoreCachePaths) - 1
+        If $g_aTOTPStoreCachePaths[$i] = $sPath Then
+            $g_aTOTPStoreCacheKeys[$i] = $bKey
+            Return True
+        EndIf
+    Next
+    Local $iCount = UBound($g_aTOTPStoreCachePaths)
+    ReDim $g_aTOTPStoreCachePaths[$iCount + 1]
+    ReDim $g_aTOTPStoreCacheKeys[$iCount + 1]
+    $g_aTOTPStoreCachePaths[$iCount] = $sPath
+    $g_aTOTPStoreCacheKeys[$iCount] = $bKey
+    Return True
+EndFunc   ;==>__TOTP_CacheSet
+
+Func __TOTP_CacheGet($sFile)
+    Local $sPath = __TOTP_NormalizePath($sFile)
+    For $i = 0 To UBound($g_aTOTPStoreCachePaths) - 1
+        If $g_aTOTPStoreCachePaths[$i] = $sPath Then
+            If IsBinary($g_aTOTPStoreCacheKeys[$i]) And BinaryLen($g_aTOTPStoreCacheKeys[$i]) > 0 Then _
+                    Return SetError(0, 0, $g_aTOTPStoreCacheKeys[$i])
+            ExitLoop
+        EndIf
+    Next
+    Return SetError(1, 0, Binary(""))
+EndFunc   ;==>__TOTP_CacheGet
+
+Func __TOTP_CacheClear($sFile)
+    Local $sPath = __TOTP_NormalizePath($sFile)
+    For $i = 0 To UBound($g_aTOTPStoreCachePaths) - 1
+        If $g_aTOTPStoreCachePaths[$i] = $sPath Then
+            $g_aTOTPStoreCacheKeys[$i] = Binary("")
+        EndIf
+    Next
+    Return True
+EndFunc   ;==>__TOTP_CacheClear
+
+Func __TOTP_GetEntropy($sFile)
+    Local $aMeta = __TOTP_ReadMeta($sFile)
+    If @error Then Return SetError(@error, @extended, Binary(""))
+    If Not IsArray($aMeta) Then Return SetError(0, 0, Binary(""))
+
+    Local $bKey = __TOTP_CacheGet($sFile)
+    If @error Or Not IsBinary($bKey) Or BinaryLen($bKey) = 0 Then _
+            Return SetError($TOTP_STORE_ERR_PASSWORD, 1, Binary(""))
+    If Not __TOTP_CheckKey($bKey, $aMeta) Then
+        __TOTP_CacheClear($sFile)
+        Return SetError($TOTP_STORE_ERR_PASSWORD, 1, Binary(""))
+    EndIf
+    Return SetError(0, 0, $bKey)
+EndFunc   ;==>__TOTP_GetEntropy
+
+Func __TOTP_RekeyVault($sFile, $bOldKey, $bNewKey, $bProtectNew, Const ByRef $aNewMeta)
+    Local $sTemp = __TOTP_CopyForUpdate($sFile)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+
+    Local $aNames = IniReadSectionNames($sFile)
+    If IsArray($aNames) Then
+        For $i = 1 To $aNames[0]
+            Local $sId = $aNames[$i]
+            If Not __TOTP_IsId($sId) Then ContinueLoop
+
+            Local $sData = IniRead($sFile, $sId, "data", "")
+            If $sData = "" Then ContinueLoop
+
+            Local $bPlain = __TOTP_DPAPI(Binary("0x" & $sData), False, $bOldKey)
+            If @error Then
+                FileDelete($sTemp)
+                Return SetError($TOTP_STORE_ERR_PROTECTION, 0, False)
+            EndIf
+
+            Local $sPlain = BinaryToString($bPlain, 4)
+            Local $sPrefix = StringLower($sId) & "#"
+            If StringLeft($sPlain, StringLen($sPrefix)) <> $sPrefix Then
+                FileDelete($sTemp)
+                Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+            EndIf
+
+            Local $bCipher = __TOTP_DPAPI(StringToBinary($sPlain, 4), True, $bNewKey)
+            If @error Then
+                FileDelete($sTemp)
+                Return SetError($TOTP_STORE_ERR_PROTECTION, 0, False)
+            EndIf
+
+            If Not IniWrite($sTemp, $sId, "data", Hex($bCipher)) Then
+                FileDelete($sTemp)
+                Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+            EndIf
+        Next
+    EndIf
+
+    If $bProtectNew Then
+        __TOTP_WriteMeta($sTemp, $aNewMeta)
+        If @error Then
+            FileDelete($sTemp)
+            Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+        EndIf
+    Else
+        IniDelete($sTemp, $TOTP_STORE_META_SECTION)
+    EndIf
+
+    __TOTP_Commit($sFile, $sTemp)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, 0, False)
+    Return SetError(0, 0, True)
+EndFunc   ;==>__TOTP_RekeyVault
+
+Func __TOTP_MigrationIdBase($sLabel)
+    Local $sBase = StringStripWS($sLabel, 3)
+    If $sBase = "" Then $sBase = "account"
+    $sBase = StringRegExpReplace($sBase, "[^A-Za-z0-9._@-]+", "-")
+    $sBase = StringRegExpReplace($sBase, "^-+|-+\z", "")
+    If $sBase = "" Then $sBase = "account"
+    If StringLen($sBase) > 56 Then $sBase = StringLeft($sBase, 56)
+    $sBase = StringRegExpReplace($sBase, "[-.]+\z", "")
+    If $sBase = "" Then $sBase = "account"
+    Return $sBase
+EndFunc   ;==>__TOTP_MigrationIdBase
+
+Func __TOTP_MigrationResolveId($sFile, Const ByRef $aEntry, $sUsed, ByRef $bDuplicate)
+    $bDuplicate = False
+    Local $sBase = __TOTP_MigrationIdBase($aEntry[1])
+    Local $iSuffix = 1
+
+    While $iSuffix <= 9999
+        Local $sCandidate = $sBase
+        If $iSuffix > 1 Then
+            Local $sTail = "-" & $iSuffix
+            Local $iKeep = 64 - StringLen($sTail)
+            $sCandidate = StringLeft($sBase, $iKeep) & $sTail
+        EndIf
+
+        If Not StringInStr($sUsed, "|" & StringLower($sCandidate) & "|") Then Return $sCandidate
+
+        If IniRead($sFile, $sCandidate, "data", "") <> "" Then
+            Local $aRec = __TOTP_Load($sFile, $sCandidate, "A", 7)
+            If Not @error Then
+                If $aRec[1] = $aEntry[0] And Number($aRec[2]) = $aEntry[3] And _
+                        Number($aRec[3]) = 30 And $aRec[4] = $aEntry[4] And _
+                        $aRec[5] = Hex(StringToBinary($aEntry[1], 4)) And _
+                        $aRec[6] = Hex(StringToBinary($aEntry[2], 4)) Then
+                    $bDuplicate = True
+                    Return ""
+                EndIf
+            EndIf
+        EndIf
+
+        $iSuffix += 1
+    WEnd
+
+    Return SetError(1, 0, "")
+EndFunc   ;==>__TOTP_MigrationResolveId
+
+Func __TOTP_Base64Value($sChar)
+    If StringLen($sChar) <> 1 Then Return -1
+    Local $iCode = Asc($sChar)
+    If $iCode >= 65 And $iCode <= 90 Then Return $iCode - 65
+    If $iCode >= 97 And $iCode <= 122 Then Return $iCode - 97 + 26
+    If $iCode >= 48 And $iCode <= 57 Then Return $iCode - 48 + 52
+    If $iCode = 43 Then Return 62
+    If $iCode = 47 Then Return 63
+    Return -1
+EndFunc   ;==>__TOTP_Base64Value
+
+Func __TOTP_Base64Decode($sInput)
+    If Not IsString($sInput) Then Return SetError(1, 0, Binary(""))
+    Local $sClean = StringRegExpReplace($sInput, "\s", "")
+    If $sClean = "" Then Return SetError(1, 0, Binary(""))
+    $sClean = StringReplace(StringReplace($sClean, "-", "+"), "_", "/")
+
+    Local $iPadPos = StringInStr($sClean, "=")
+    Local $sBody = $sClean
+    If $iPadPos Then
+        $sBody = StringLeft($sClean, $iPadPos - 1)
+        Local $sPad = StringMid($sClean, $iPadPos)
+        If Not StringRegExp($sPad, "^={1,2}\z") Then Return SetError(2, 0, Binary(""))
+        If Mod(StringLen($sClean), 4) <> 0 Then Return SetError(2, 0, Binary(""))
+        If StringLen($sPad) = 1 And Mod(StringLen($sBody), 4) <> 3 Then Return SetError(2, 0, Binary(""))
+        If StringLen($sPad) = 2 And Mod(StringLen($sBody), 4) <> 2 Then Return SetError(2, 0, Binary(""))
+    Else
+        If Mod(StringLen($sBody), 4) = 1 Then Return SetError(2, 0, Binary(""))
+    EndIf
+
+    If $sBody = "" Then Return SetError(1, 0, Binary(""))
+    If Not StringRegExp($sBody, "^[A-Za-z0-9+/]+\z") Then Return SetError(2, 0, Binary(""))
+
+    Local $sHex = "", $iLen = StringLen($sBody), $i = 1
+    While $i <= $iLen
+        Local $iRemain = $iLen - $i + 1
+        Local $iCount = ($iRemain >= 4) ? 4 : $iRemain
+        Local $sChunk = StringMid($sBody, $i, $iCount)
+        Local $aVals[4] = [0, 0, 0, 0]
+        For $j = 1 To $iCount
+            Local $iVal = __TOTP_Base64Value(StringMid($sChunk, $j, 1))
+            If $iVal < 0 Then Return SetError(2, 0, Binary(""))
+            $aVals[$j - 1] = $iVal
+        Next
+
+        If $iCount = 4 Then
+            $sHex &= Hex(BitOR(BitShift($aVals[0], -2), BitShift($aVals[1], 4)), 2)
+            $sHex &= Hex(BitOR(BitAND(BitShift($aVals[1], -4), 0xF0), BitShift($aVals[2], 2)), 2)
+            $sHex &= Hex(BitOR(BitAND(BitShift($aVals[2], -6), 0xC0), $aVals[3]), 2)
+        ElseIf $iCount = 3 Then
+            If BitAND($aVals[2], 0x03) <> 0 Then Return SetError(2, 0, Binary(""))
+            $sHex &= Hex(BitOR(BitShift($aVals[0], -2), BitShift($aVals[1], 4)), 2)
+            $sHex &= Hex(BitOR(BitAND(BitShift($aVals[1], -4), 0xF0), BitShift($aVals[2], 2)), 2)
+        ElseIf $iCount = 2 Then
+            If BitAND($aVals[1], 0x0F) <> 0 Then Return SetError(2, 0, Binary(""))
+            $sHex &= Hex(BitOR(BitShift($aVals[0], -2), BitShift($aVals[1], 4)), 2)
+        Else
+            Return SetError(2, 0, Binary(""))
+        EndIf
+
+        $i += $iCount
+    WEnd
+
+    If $sHex = "" Then Return SetError(2, 0, Binary(""))
+    Return SetError(0, 0, Binary("0x" & $sHex))
+EndFunc   ;==>__TOTP_Base64Decode
+
+Func __TOTP_ProtoReadVarint($bData, ByRef $iPos, ByRef $vValue)
+    Local $iLen = BinaryLen($bData)
+    Local $iShift = 0, $iCount = 0, $vResult = 0, $bHigh = False, $iByte = 0
+
+    While $iPos <= $iLen
+        $iByte = Number(BinaryMid($bData, $iPos, 1))
+        $iPos += 1
+        $iCount += 1
+        If $iCount > 10 Then Return SetError(1, 0, False)
+
+        If $iCount <= 4 Then
+            $vResult = BitOR($vResult, BitShift(BitAND($iByte, 0x7F), -$iShift))
+        ElseIf $iCount = 5 Then
+            If BitAND($iByte, 0x70) <> 0 Then $bHigh = True
+            $vResult = BitOR($vResult, BitShift(BitAND($iByte, 0x0F), -28))
+        Else
+            $bHigh = True
+        EndIf
+
+        If BitAND($iByte, 0x80) = 0 Then
+            $vValue = $vResult
+            If $bHigh Then Return SetError(0, 1, True)
+            Return SetError(0, 0, True)
+        EndIf
+        $iShift += 7
+    WEnd
+
+    Return SetError(1, 0, False)
+EndFunc   ;==>__TOTP_ProtoReadVarint
+
+Func __TOTP_ParseMigrationEntry($bData)
+    Local $iPos = 1, $iLen = BinaryLen($bData)
+    Local $bSecret = Binary(""), $sName = "", $sIssuer = ""
+    Local $iAlgorithm = 0, $iDigits = 0, $iType = 0
+
+    While $iPos <= $iLen
+        Local $iTag = 0
+        __TOTP_ProtoReadVarint($bData, $iPos, $iTag)
+        If @error Or @extended Or $iTag <= 0 Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+        Local $iField = BitShift($iTag, 3)
+        Local $iWire = BitAND($iTag, 7)
+        If $iField <= 0 Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+        Switch $iWire
+            Case 0
+                Local $vValue = 0
+                __TOTP_ProtoReadVarint($bData, $iPos, $vValue)
+                Local $iReadErr = @error, $iReadExt = @extended
+                If $iReadErr Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                If $iField = 4 Or $iField = 5 Or $iField = 6 Then
+                    If $iReadExt Then Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+                    If $iField = 4 Then
+                        $iAlgorithm = $vValue
+                    ElseIf $iField = 5 Then
+                        $iDigits = $vValue
+                    Else
+                        $iType = $vValue
+                    EndIf
+                EndIf
+            Case 1
+                If $iPos + 7 > $iLen Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                $iPos += 8
+            Case 2
+                Local $iSubLen = 0
+                __TOTP_ProtoReadVarint($bData, $iPos, $iSubLen)
+                If @error Or @extended Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                If $iSubLen < 0 Or $iSubLen > $iLen - $iPos + 1 Then _
+                        Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                Local $bSub = Binary("")
+                If $iSubLen > 0 Then $bSub = BinaryMid($bData, $iPos, $iSubLen)
+                $iPos += $iSubLen
+                If $iField = 1 Then
+                    $bSecret = $bSub
+                ElseIf $iField = 2 Then
+                    $sName = BinaryToString($bSub, 4)
+                ElseIf $iField = 3 Then
+                    $sIssuer = BinaryToString($bSub, 4)
+                EndIf
+            Case 5
+                If $iPos + 3 > $iLen Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                $iPos += 4
+            Case Else
+                Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+        EndSwitch
+    WEnd
+
+    If BinaryLen($bSecret) = 0 Or BinaryLen($bSecret) > 64 Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+
+    $sName = StringStripWS($sName, 3)
+    $sIssuer = StringStripWS($sIssuer, 3)
+    If StringLen($sName) > 512 Or StringLen($sIssuer) > 512 Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+    If StringRegExp($sName, "[\x00-\x1F\x7F]") Or StringRegExp($sIssuer, "[\x00-\x1F\x7F]") Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+    If $sName = "" Then
+        If $sIssuer = "" Then Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+        $sName = "account"
+    EndIf
+
+    If $iType <> 2 Then Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+
+    Local $sAlgorithm
+    Switch $iAlgorithm
+        Case 0, 1
+            $sAlgorithm = "SHA1"
+        Case 2
+            $sAlgorithm = "SHA256"
+        Case 3
+            $sAlgorithm = "SHA512"
+        Case Else
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+    EndSwitch
+
+    Local $iDigitCount
+    Switch $iDigits
+        Case 0, 1
+            $iDigitCount = 6
+        Case 2
+            $iDigitCount = 8
+        Case Else
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+    EndSwitch
+
+    Local $sSecret = __TOTP_Base32Encode($bSecret)
+    If @error Or $sSecret = "" Then Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+
+    Local $aResult[5]
+    $aResult[0] = $sSecret
+    $aResult[1] = $sName
+    $aResult[2] = $sIssuer
+    $aResult[3] = $iDigitCount
+    $aResult[4] = $sAlgorithm
+    Return SetError(0, 0, $aResult)
+EndFunc   ;==>__TOTP_ParseMigrationEntry
+
+Func __TOTP_ParseMigrationPayload($bData)
+    Local $iPos = 1, $iLen = BinaryLen($bData)
+    Local $aParams[0]
+    Local $iVersion = 0, $bVersionSeen = False, $iBatchSize = 0, $iBatchIndex = 0
+
+    While $iPos <= $iLen
+        Local $iTag = 0
+        __TOTP_ProtoReadVarint($bData, $iPos, $iTag)
+        If @error Or @extended Or $iTag <= 0 Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+        Local $iField = BitShift($iTag, 3)
+        Local $iWire = BitAND($iTag, 7)
+        If $iField <= 0 Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+        Switch $iWire
+            Case 0
+                Local $vValue = 0
+                __TOTP_ProtoReadVarint($bData, $iPos, $vValue)
+                Local $iReadErr = @error, $iReadExt = @extended
+                If $iReadErr Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                If $iField = 2 Or $iField = 3 Or $iField = 4 Then
+                    If $iReadExt Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                    If $iField = 2 Then
+                        $iVersion = $vValue
+                        $bVersionSeen = True
+                    ElseIf $iField = 3 Then
+                        $iBatchSize = $vValue
+                    Else
+                        $iBatchIndex = $vValue
+                    EndIf
+                EndIf
+            Case 1
+                If $iPos + 7 > $iLen Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                $iPos += 8
+            Case 2
+                Local $iSubLen = 0
+                __TOTP_ProtoReadVarint($bData, $iPos, $iSubLen)
+                If @error Or @extended Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                If $iSubLen < 0 Or $iSubLen > $iLen - $iPos + 1 Then _
+                        Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                Local $bSub = Binary("")
+                If $iSubLen > 0 Then $bSub = BinaryMid($bData, $iPos, $iSubLen)
+                $iPos += $iSubLen
+                If $iField = 1 Then
+                    If BinaryLen($bSub) = 0 Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                    ReDim $aParams[UBound($aParams) + 1]
+                    $aParams[UBound($aParams) - 1] = $bSub
+                EndIf
+            Case 5
+                If $iPos + 3 > $iLen Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+                $iPos += 4
+            Case Else
+                Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+        EndSwitch
+    WEnd
+
+    If $bVersionSeen And $iVersion <> 1 Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+    If $iBatchSize > 0 And $iBatchIndex >= $iBatchSize Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+    If UBound($aParams) = 0 Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+    Local $aEntries[UBound($aParams)][5]
+    For $i = 0 To UBound($aParams) - 1
+        Local $aEntry = __TOTP_ParseMigrationEntry($aParams[$i])
+        If @error Then Return SetError($TOTP_STORE_ERR_PARAMETER, @extended, 0)
+        For $j = 0 To 4
+            $aEntries[$i][$j] = $aEntry[$j]
+        Next
+    Next
+
+    Return SetError(0, 0, $aEntries)
+EndFunc   ;==>__TOTP_ParseMigrationPayload
+
+Func __TOTP_ParseMigrationURI($sURI)
+    If Not IsString($sURI) Or StringStripWS($sURI, 3) = "" Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 1, 0)
+
+    Local $aMatch = StringRegExp(StringStripWS($sURI, 3), _
+            "^(?i)otpauth-migration://offline\?([^#]*)\z", 1)
+    If @error Or Not IsArray($aMatch) Or UBound($aMatch) <> 1 Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 1, 0)
+
+    Local $sData = "", $bFound = False
+    If $aMatch[0] <> "" Then
+        Local $aQuery = StringSplit($aMatch[0], "&", 2)
+        For $i = 0 To UBound($aQuery) - 1
+            If $aQuery[$i] = "" Then ContinueLoop
+            Local $iSep = StringInStr($aQuery[$i], "=")
+            Local $sRawKey, $sRawValue
+            If $iSep Then
+                $sRawKey = StringLeft($aQuery[$i], $iSep - 1)
+                $sRawValue = StringMid($aQuery[$i], $iSep + 1)
+            Else
+                $sRawKey = $aQuery[$i]
+                $sRawValue = ""
+            EndIf
+            Local $sKey = _TOTP_URIDecode($sRawKey)
+            If @error Then Return SetError($TOTP_STORE_ERR_PARAMETER, 1, 0)
+            Local $sValue = _TOTP_URIDecode($sRawValue)
+            If @error Then Return SetError($TOTP_STORE_ERR_PARAMETER, 1, 0)
+            If StringLower(StringStripWS($sKey, 3)) = "data" Then
+                $sData = $sValue
+                $bFound = True
+            EndIf
+        Next
+    EndIf
+
+    If Not $bFound Or $sData = "" Then Return SetError($TOTP_STORE_ERR_PARAMETER, 1, 0)
+
+    Local $bPayload = __TOTP_Base64Decode($sData)
+    If @error Or Not IsBinary($bPayload) Or BinaryLen($bPayload) = 0 Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+    Local $aEntries = __TOTP_ParseMigrationPayload($bPayload)
+    If @error Then Return SetError($TOTP_STORE_ERR_PARAMETER, @extended, 0)
+    Return SetError(0, 0, $aEntries)
+EndFunc   ;==>__TOTP_ParseMigrationURI
 
 ; Legacy helper kept for callers of v1.0; delegates to TOTP.au3.
 Func __TOTP_URIDecode($sText)
@@ -1132,6 +2144,197 @@ Func __TOTP_RunStoreTest($sFile)
 
     FileDelete($sFile2)
     If FileExists($sFile2) Then Return 62
+
+    ; --- Cross-session mutex and atomic temp files -----------------------
+    Local $sLockA = __TOTP_LockName($sFile)
+    Local $sLockB = __TOTP_LockName($sFile & "x")
+    If StringLeft($sLockA, 7) <> "Global\" Or StringLen($sLockA) <= 7 Or _
+            $sLockA <> __TOTP_LockName($sFile) Or $sLockA = $sLockB Then Return 63
+
+    ; --- Google Authenticator migration import ---------------------------
+    Local $sMigOne = "otpauth-migration://offline?data=" & _
+            "CjoKCkhlbGxvId6tvu8SEWFsaWNlQGV4YW1wbGUuY29tGgRBQ01FIAEoATACOACaBgdpZ25vcmVkkAYqCiwKFAABAgMEBQYHCAkKCwwNDg8QERITEgNCb2IaB0V4YW1wbGUgAigCMAI4ABABGAEgACi5YA%3D%3D"
+    Local $sMigDup = "otpauth-migration://offline?data=" & _
+            "CjoKCkhlbGxvId6tvu8SEWFsaWNlQGV4YW1wbGUuY29tGgRBQ01FIAEoATACOACaBgdpZ25vcmVkkAYqCi0KCjEyMzQ1Njc4OTASEWFsaWNlQGV4YW1wbGUuY29tGgRBQ01FIAEoATACOAAQARgBIAAoYw%3D%3D"
+    Local $sMigHotp = "otpauth-migration://offline?data=" & _
+            "CjoKCkhlbGxvId6tvu8SEWFsaWNlQGV4YW1wbGUuY29tGgRBQ01FIAEoATACOACaBgdpZ25vcmVkkAYqCiwKCkhlbGxvId6tvu8SEGhvdHBAZXhhbXBsZS5jb20aBEFDTUUgASgBMAE4BRABGAEgACgH"
+    Local $sMigMd5 = "otpauth-migration://offline?data=" & _
+            "CisKCkhlbGxvId6tvu8SD21kNUBleGFtcGxlLmNvbRoEQUNNRSAEKAEwAjgAEAEYASAAKAg%3D"
+    Local $sMigNoType = "otpauth-migration://offline?data=" & _
+            "Ci4KCkhlbGxvId6tvu8SEm5vdHlwZUBleGFtcGxlLmNvbRoEQUNNRSABKAEwADgAEAEYASAAKAk%3D"
+
+    Local $aMig = _TOTP_Auth_ImportMigration($sFile, $sMigOne)
+    Local $iMigErr = @error, $iMigExt = @extended
+    If $iMigErr Or Not IsArray($aMig) Or UBound($aMig) <> 2 Or $iMigExt <> 0 Then Return 64
+    If $aMig[0] <> "alice@example.com" Or $aMig[1] <> "Bob" Then Return 65
+
+    Local $aMigInfo = _TOTP_Auth_GetInfo($sFile, "alice@example.com")
+    If @error Or $aMigInfo[0] <> "alice@example.com" Or $aMigInfo[1] <> "ACME" Or _
+            $aMigInfo[2] <> "alice@example.com" Or $aMigInfo[3] <> 6 Or _
+            $aMigInfo[4] <> 30 Or $aMigInfo[5] <> "SHA1" Then Return 66
+
+    Local $sMigExport = _TOTP_Auth_ExportURI($sFile, "alice@example.com")
+    Local $aMigParsed = _TOTP_ParseProvisioningURI($sMigExport)
+    If @error Or $aMigParsed[4] <> "JBSWY3DPEHPK3PXP" Or _
+            $aMigParsed[1] <> "alice@example.com" Or $aMigParsed[2] <> "ACME" Then Return 67
+
+    $aMigInfo = _TOTP_Auth_GetInfo($sFile, "Bob")
+    If @error Or $aMigInfo[0] <> "Bob" Or $aMigInfo[1] <> "Example" Or _
+            $aMigInfo[3] <> 8 Or $aMigInfo[4] <> 30 Or $aMigInfo[5] <> "SHA256" Then Return 68
+
+    $sMigExport = _TOTP_Auth_ExportURI($sFile, "Bob")
+    $aMigParsed = _TOTP_ParseProvisioningURI($sMigExport)
+    If @error Or $aMigParsed[4] <> "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQT" Then Return 69
+
+    ; Re-importing the same payload skips identical existing accounts.
+    $aMig = _TOTP_Auth_ImportMigration($sFile, $sMigOne)
+    $iMigErr = @error
+    $iMigExt = @extended
+    If $iMigErr Or Not IsArray($aMig) Or UBound($aMig) <> 0 Or $iMigExt <> 2 Then Return 70
+
+    ; Same label with a different secret: the first is skipped, the second
+    ; gets a -2 suffix.
+    $aMig = _TOTP_Auth_ImportMigration($sFile, $sMigDup)
+    $iMigErr = @error
+    $iMigExt = @extended
+    If $iMigErr Or Not IsArray($aMig) Or UBound($aMig) <> 1 Or $iMigExt <> 1 Then Return 71
+    If $aMig[0] <> "alice@example.com-2" Then Return 72
+    $aMigInfo = _TOTP_Auth_GetInfo($sFile, "alice@example.com-2")
+    If @error Or $aMigInfo[0] <> "alice@example.com" Or $aMigInfo[1] <> "ACME" Then Return 73
+    $aMigParsed = _TOTP_ParseProvisioningURI(_TOTP_Auth_ExportURI($sFile, "alice@example.com-2"))
+    If @error Or $aMigParsed[4] <> "GEZDGNBVGY3TQOJQ" Then Return 74
+
+    ; Unsupported entries reject the whole batch.
+    Local $aMigIds = _TOTP_Store_List($sFile, "A")
+    If @error Or UBound($aMigIds) <> 7 Then Return 75
+
+    Local $vMigBad = _TOTP_Auth_ImportMigration($sFile, $sMigHotp)
+    $iMigErr = @error
+    $iMigExt = @extended
+    If IsArray($vMigBad) Or $iMigErr <> $TOTP_STORE_ERR_PARAMETER Or $iMigExt <> 3 Then Return 76
+
+    $vMigBad = _TOTP_Auth_ImportMigration($sFile, $sMigMd5)
+    $iMigErr = @error
+    $iMigExt = @extended
+    If IsArray($vMigBad) Or $iMigErr <> $TOTP_STORE_ERR_PARAMETER Or $iMigExt <> 3 Then Return 77
+
+    $vMigBad = _TOTP_Auth_ImportMigration($sFile, $sMigNoType)
+    $iMigErr = @error
+    $iMigExt = @extended
+    If IsArray($vMigBad) Or $iMigErr <> $TOTP_STORE_ERR_PARAMETER Or $iMigExt <> 3 Then Return 78
+
+    $aMigIds = _TOTP_Store_List($sFile, "A")
+    If @error Or UBound($aMigIds) <> 7 Then Return 79
+
+    ; Malformed migration URIs, Base64 and protobuf payloads.
+    $vMigBad = _TOTP_Auth_ImportMigration($sFile, $sURI)
+    $iMigErr = @error
+    $iMigExt = @extended
+    If IsArray($vMigBad) Or $iMigErr <> $TOTP_STORE_ERR_PARAMETER Or $iMigExt <> 1 Then Return 80
+
+    $vMigBad = _TOTP_Auth_ImportMigration($sFile, "otpauth-migration://offline?data=!!!!")
+    $iMigErr = @error
+    $iMigExt = @extended
+    If IsArray($vMigBad) Or $iMigErr <> $TOTP_STORE_ERR_PARAMETER Or $iMigExt <> 2 Then Return 81
+
+    $vMigBad = _TOTP_Auth_ImportMigration($sFile, "otpauth-migration://offline?data=AAAA")
+    $iMigErr = @error
+    $iMigExt = @extended
+    If IsArray($vMigBad) Or $iMigErr <> $TOTP_STORE_ERR_PARAMETER Or $iMigExt <> 2 Then Return 82
+
+    Local $hTempFind = FileFindFirstFile($sFile & ".tmp.*")
+    If $hTempFind <> -1 Then
+        FileClose($hTempFind)
+        Return 83
+    EndIf
+
+    ; --- Optional master password ----------------------------------------
+    If _TOTP_Store_IsProtected($sFile) Or @error Then Return 84
+
+    Local $bPwdOk = _TOTP_Store_SetPassword($sFile, "", "short")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PARAMETER Or @extended <> 2 Then Return 85
+
+    $bPwdOk = _TOTP_Store_SetPassword($sFile, "unexpected", "correct horse battery staple")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 3 Then Return 86
+
+    If Not _TOTP_Store_SetPassword($sFile, "", "correct horse battery staple") Then Return 87
+    If Not _TOTP_Store_IsProtected($sFile) Or @error Then Return 88
+
+    ; SetPassword caches the new key, so records stay readable.
+    $aMigInfo = _TOTP_Auth_GetInfo($sFile, "Bob")
+    If @error Or $aMigInfo[5] <> "SHA256" Then Return 89
+
+    If Not _TOTP_Store_Lock($sFile) Then Return 90
+
+    _TOTP_Auth_GetInfo($sFile, "Bob")
+    If @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 1 Then Return 91
+
+    _TOTP_Store_List($sFile, "A")
+    If @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 1 Then Return 92
+
+    $bPwdOk = _TOTP_Auth_Import($sFile, "lockedadd", $sEncodedURI)
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 1 Then Return 93
+
+    $bPwdOk = _TOTP_Store_Remove($sFile, "Bob")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 1 Then Return 94
+
+    $vMigBad = _TOTP_Auth_ImportMigration($sFile, $sMigOne)
+    $iMigErr = @error
+    $iMigExt = @extended
+    If IsArray($vMigBad) Or $iMigErr <> $TOTP_STORE_ERR_PASSWORD Or $iMigExt <> 1 Then Return 95
+
+    $bPwdOk = _TOTP_Store_Unlock($sFile, "wrong password")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 2 Then Return 96
+
+    _TOTP_Auth_GetInfo($sFile, "Bob")
+    If @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 1 Then Return 97
+
+    $bPwdOk = _TOTP_Store_Unlock($sFile, "")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 2 Then Return 98
+
+    If Not _TOTP_Store_Unlock($sFile, "correct horse battery staple") Then Return 99
+    $aMigInfo = _TOTP_Auth_GetInfo($sFile, "Bob")
+    If @error Or $aMigInfo[5] <> "SHA256" Then Return 100
+    Local $aPwdStatus = _TOTP_Verifier_GetStatus($sFile, "alice", $T + 1000)
+    If @error Or Not IsArray($aPwdStatus) Or $aPwdStatus[0] <> "active" Then Return 101
+
+    ; Wrong current password on change leaves the vault untouched.
+    $bPwdOk = _TOTP_Store_SetPassword($sFile, "wrong password", "new password 123")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 2 Then Return 102
+    $aMigInfo = _TOTP_Auth_GetInfo($sFile, "Bob")
+    If @error Or $aMigInfo[5] <> "SHA256" Then Return 103
+
+    If Not _TOTP_Store_SetPassword($sFile, "correct horse battery staple", "new password 123") Then Return 104
+    _TOTP_Store_Lock($sFile)
+
+    $bPwdOk = _TOTP_Store_Unlock($sFile, "correct horse battery staple")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 2 Then Return 105
+    If Not _TOTP_Store_Unlock($sFile, "new password 123") Then Return 106
+    $aMigInfo = _TOTP_Auth_GetInfo($sFile, "Bob")
+    If @error Or $aMigInfo[5] <> "SHA256" Then Return 107
+
+    ; Removal requires the current password and restores a plain vault.
+    $bPwdOk = _TOTP_Store_SetPassword($sFile, "wrong password", "")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 2 Then Return 108
+
+    If Not _TOTP_Store_SetPassword($sFile, "new password 123", "") Then Return 109
+    If _TOTP_Store_IsProtected($sFile) Or @error Then Return 110
+
+    $aMigInfo = _TOTP_Auth_GetInfo($sFile, "Bob")
+    If @error Or $aMigInfo[5] <> "SHA256" Then Return 111
+
+    Local $aMetaSection = IniReadSection($sFile, $TOTP_STORE_META_SECTION)
+    If @error = 0 Or IsArray($aMetaSection) Then Return 112
+
+    $bPwdOk = _TOTP_Store_Unlock($sFile, "anything")
+    If $bPwdOk Or @error <> $TOTP_STORE_ERR_PASSWORD Or @extended <> 3 Then Return 113
+    If Not _TOTP_Store_Unlock($sFile, "") Then Return 114
+
+    $hTempFind = FileFindFirstFile($sFile & ".tmp.*")
+    If $hTempFind <> -1 Then
+        FileClose($hTempFind)
+        Return 115
+    EndIf
 
     Return 0
 EndFunc   ;==>__TOTP_RunStoreTest
