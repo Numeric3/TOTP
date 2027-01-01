@@ -3,16 +3,18 @@
 
 ; #INDEX# ===================================================================
 ; Title .........: TOTP_Store
-; UDF Version ...: 2.1
+; UDF Version ...: 2.2
 ; AutoIt Version : 3.3.18.0
 ; Description ...: Persistent layer on top of TOTP.au3.
 ;                  Verifier      - enrollment, login check, anti-replay,
 ;                                  lockout, status/unlock and one-time
 ;                                  recovery codes.
-;                  Authenticator - otpauth://totp/ import, account info and
-;                                  code generation. The issuer is stored
-;                                  explicitly; legacy records without it
-;                                  still fall back to the label prefix.
+;                  Authenticator - otpauth://totp/ import, account info,
+;                                  code generation, otpauth URI export,
+;                                  JSON export and JSON import. The issuer
+;                                  is stored explicitly; legacy records
+;                                  without it still fall back to the label
+;                                  prefix.
 ; Author ........: Numeric1
 ; Remarks .......: Each record is encrypted with Windows DPAPI: only the same
 ;                  Windows account on the same machine can read it. Run a
@@ -35,6 +37,9 @@
 ; _TOTP_Auth_Import                ($sFile, $sId, $sURI)           -> True / False
 ; _TOTP_Auth_GetCode               ($sFile, $sId)                  -> code, @extended = seconds left
 ; _TOTP_Auth_GetInfo               ($sFile, $sId)                  -> account info array
+; _TOTP_Auth_ExportURI             ($sFile, $sId)                  -> otpauth URI string
+; _TOTP_Auth_ExportJSON            ($sFile)                        -> JSON string
+; _TOTP_Auth_ImportJSON            ($sFile, $sJSON)                -> imported IDs array
 ; _TOTP_Store_List                 ($sFile [, $sKind = ""])        -> account IDs array
 ; _TOTP_Store_Remove               ($sFile, $sId)                  -> True / False
 ; _TOTP_Store_SelfTest             ()                              -> True / False
@@ -43,7 +48,7 @@
 ; tests and deterministic replay; production code must leave it at Default.
 ; ============================================================================
 
-Global Const $TOTP_STORE_VERSION = "2.1.0"
+Global Const $TOTP_STORE_VERSION = "2.2.0"
 
 Global Const $TOTP_STORE_ERR_PARAMETER = 1
 Global Const $TOTP_STORE_ERR_STORAGE = 2
@@ -286,6 +291,156 @@ Func _TOTP_Auth_GetInfo($sFile, $sId)
 
     Return SetError(0, 0, $aResult)
 EndFunc   ;==>_TOTP_Auth_GetInfo
+
+; Rebuilds a canonical otpauth://totp/ URI with the original label, stored
+; issuer (or legacy label prefix), digits, period and algorithm.
+; The returned URI contains the secret: treat it as sensitive data.
+; @extended on failure: parser error for corrupt records.
+Func _TOTP_Auth_ExportURI($sFile, $sId)
+    If Not __TOTP_IsId($sId) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 0, "")
+    Local $aRec = __TOTP_Load($sFile, $sId, "A", 7)
+    If @error Then Return SetError(@error, 0, "")
+
+    Local $sLabel = ""
+    If $aRec[5] <> "" Then $sLabel = BinaryToString(Binary("0x" & $aRec[5]), 4)
+
+    Local $sIssuer = ""
+    If $aRec[6] <> "" Then $sIssuer = BinaryToString(Binary("0x" & $aRec[6]), 4)
+    $sIssuer = StringStripWS($sIssuer, 3)
+
+    ; Legacy records without a stored issuer use the label prefix.
+    Local $iColon = StringInStr($sLabel, ":")
+    If $sIssuer = "" And $iColon Then $sIssuer = StringStripWS(StringLeft($sLabel, $iColon - 1), 3)
+
+    Local $sEncodedLabel = _TOTP_URIEncode($sLabel)
+    If @error Then Return SetError($TOTP_STORE_ERR_CRYPTO, @error, "")
+    Local $sEncodedIssuer = ""
+    If $sIssuer <> "" Then
+        $sEncodedIssuer = _TOTP_URIEncode($sIssuer)
+        If @error Then Return SetError($TOTP_STORE_ERR_CRYPTO, @error, "")
+    EndIf
+
+    Local $sURI = "otpauth://totp/" & $sEncodedLabel & "?secret=" & $aRec[1]
+    If $sEncodedIssuer <> "" Then $sURI &= "&issuer=" & $sEncodedIssuer
+    $sURI &= "&algorithm=" & $aRec[4] & "&digits=" & $aRec[2] & "&period=" & $aRec[3]
+
+    ; Validate the rebuilt URI so corrupt records are not exported.
+    _TOTP_ParseProvisioningURI($sURI)
+    If @error Then Return SetError($TOTP_STORE_ERR_STORAGE, @error, "")
+
+    Return SetError(0, 0, $sURI)
+EndFunc   ;==>_TOTP_Auth_ExportURI
+
+; Exports every readable authenticator account as JSON:
+;   { "format": "totp-authenticator", "version": 1, "accounts": [
+;       { "id": "phone", "uri": "otpauth://totp/..." } ] }
+; The result contains the account secrets: treat it as sensitive data.
+; @extended on failure: index of the account whose URI could not be exported.
+Func _TOTP_Auth_ExportJSON($sFile)
+    Local $aIds = _TOTP_Store_List($sFile, "A")
+    If @error Then Return SetError(@error, @extended, "")
+
+    Local $sJSON = "{" & @CRLF & _
+            "  " & Chr(34) & "format" & Chr(34) & ": " & Chr(34) & "totp-authenticator" & Chr(34) & "," & @CRLF & _
+            "  " & Chr(34) & "version" & Chr(34) & ": 1," & @CRLF & _
+            "  " & Chr(34) & "accounts" & Chr(34) & ": ["
+    Local $iCount = UBound($aIds)
+
+    For $i = 0 To $iCount - 1
+        Local $sURI = _TOTP_Auth_ExportURI($sFile, $aIds[$i])
+        If @error Then Return SetError(@error, $i, "")
+        If $i > 0 Then $sJSON &= ","
+        $sJSON &= @CRLF & "    {" & @CRLF & _
+                "      " & Chr(34) & "id" & Chr(34) & ": " & Chr(34) & __TOTP_JsonEscape($aIds[$i]) & Chr(34) & "," & @CRLF & _
+                "      " & Chr(34) & "uri" & Chr(34) & ": " & Chr(34) & __TOTP_JsonEscape($sURI) & Chr(34) & @CRLF & _
+                "    }"
+    Next
+
+    If $iCount > 0 Then $sJSON &= @CRLF & "  "
+    $sJSON &= "]" & @CRLF & "}" & @CRLF
+
+    Return SetError(0, 0, $sJSON)
+EndFunc   ;==>_TOTP_Auth_ExportJSON
+
+; Imports accounts from JSON produced by _TOTP_Auth_ExportJSON(). Every entry
+; is validated before the first write; existing account IDs are skipped.
+; Returns a 0-based array of imported account IDs; @extended = skipped count.
+; Failure: 0 and @error / @extended:
+;   $TOTP_STORE_ERR_PARAMETER - 1 empty input, 2 malformed JSON/format,
+;                              3 invalid or duplicate ID in the file,
+;                              4 invalid or non-TOTP provisioning URI
+;   storage/protection errors are propagated from _TOTP_Auth_Import.
+Func _TOTP_Auth_ImportJSON($sFile, $sJSON)
+    If Not IsString($sJSON) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 1, 0)
+
+    Local $sTrim = StringRegExpReplace($sJSON, "^\s+|\s+\z", "")
+    If $sTrim = "" Then Return SetError($TOTP_STORE_ERR_PARAMETER, 1, 0)
+
+    Local $aTop = StringRegExp($sTrim, _
+            '(?s)^\{\s*"format"\s*:\s*"totp-authenticator"\s*,\s*"version"\s*:\s*1\s*,\s*"accounts"\s*:\s*\[(.*)\]\s*\}\z', 1)
+    If @error Or Not IsArray($aTop) Or UBound($aTop) <> 1 Then _
+            Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+    Local $aIds[0], $aURIs[0]
+    Local $sBody = StringRegExpReplace($aTop[0], "^\s+|\s+\z", "")
+
+    If $sBody <> "" Then
+
+        Local $aObjects = StringRegExp($sBody, "\{[^{}]*\}", 3)
+        If @error Or Not IsArray($aObjects) Or UBound($aObjects) = 0 Then _
+                Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+        ; Only object separators (commas and whitespace) may remain.
+        Local $sRest = StringRegExpReplace($sBody, "\{[^{}]*\}", "#")
+        $sRest = StringRegExpReplace($sRest, "^\s+|\s+\z", "")
+        If Not StringRegExp($sRest, "^#(\s*,\s*#)*\z") Then _
+                Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+        Local $sSeen = "|"
+
+        For $i = 0 To UBound($aObjects) - 1
+
+            Local $aFields = StringRegExp($aObjects[$i], _
+                    '(?s)^\{\s*"id"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"uri"\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}\z', 1)
+            If @error Or Not IsArray($aFields) Or UBound($aFields) <> 2 Then _
+                    Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+            Local $sId = __TOTP_JsonUnescape($aFields[0])
+            If @error Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+            Local $sURI = __TOTP_JsonUnescape($aFields[1])
+            If @error Then Return SetError($TOTP_STORE_ERR_PARAMETER, 2, 0)
+
+            If Not __TOTP_IsId($sId) Then Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+            If StringInStr($sSeen, "|" & $sId & "|") Then Return SetError($TOTP_STORE_ERR_PARAMETER, 3, 0)
+
+            Local $aParsed = _TOTP_ParseProvisioningURI($sURI)
+            If @error Or $aParsed[0] <> "totp" Then Return SetError($TOTP_STORE_ERR_PARAMETER, 4, 0)
+
+            $sSeen &= $sId & "|"
+            ReDim $aIds[UBound($aIds) + 1]
+            $aIds[UBound($aIds) - 1] = $sId
+            ReDim $aURIs[UBound($aURIs) + 1]
+            $aURIs[UBound($aURIs) - 1] = $sURI
+
+        Next
+
+    EndIf
+
+    Local $aImported[0], $iSkipped = 0
+
+    For $i = 0 To UBound($aIds) - 1
+        If _TOTP_Auth_Import($sFile, $aIds[$i], $aURIs[$i]) Then
+            ReDim $aImported[UBound($aImported) + 1]
+            $aImported[UBound($aImported) - 1] = $aIds[$i]
+        Else
+            Local $iError = @error
+            If $iError <> $TOTP_STORE_ERR_EXISTS Then Return SetError($iError, 0, 0)
+            $iSkipped += 1
+        EndIf
+    Next
+
+    Return SetError(0, $iSkipped, $aImported)
+EndFunc   ;==>_TOTP_Auth_ImportJSON
 
 ; #INTERNAL_USE_ONLY# ========================================================
 
@@ -661,6 +816,59 @@ Func __TOTP_URIDecode($sText)
     Return _TOTP_URIDecode($sText)
 EndFunc   ;==>__TOTP_URIDecode
 
+Func __TOTP_JsonEscape($sText)
+    If Not IsString($sText) Then Return ""
+    $sText = StringReplace($sText, Chr(92), Chr(92) & Chr(92))
+    $sText = StringReplace($sText, Chr(34), Chr(92) & Chr(34))
+    $sText = StringReplace($sText, Chr(13), Chr(92) & "r")
+    $sText = StringReplace($sText, Chr(10), Chr(92) & "n")
+    $sText = StringReplace($sText, Chr(9), Chr(92) & "t")
+    Return $sText
+EndFunc   ;==>__TOTP_JsonEscape
+
+Func __TOTP_JsonUnescape($sText)
+    Local $sResult = "", $i = 1, $iLen = StringLen($sText), $sChar, $sNext, $sHex
+
+    While $i <= $iLen
+        $sChar = StringMid($sText, $i, 1)
+        If $sChar = Chr(92) Then
+            $i += 1
+            If $i > $iLen Then Return SetError(1, 0, "")
+            $sNext = StringMid($sText, $i, 1)
+            Switch $sNext
+                Case Chr(92)
+                    $sResult &= Chr(92)
+                Case Chr(34)
+                    $sResult &= Chr(34)
+                Case "/"
+                    $sResult &= "/"
+                Case "b"
+                    $sResult &= Chr(8)
+                Case "f"
+                    $sResult &= Chr(12)
+                Case "n"
+                    $sResult &= Chr(10)
+                Case "r"
+                    $sResult &= Chr(13)
+                Case "t"
+                    $sResult &= Chr(9)
+                Case "u"
+                    $sHex = StringMid($sText, $i + 1, 4)
+                    If Not StringRegExp($sHex, "^[0-9A-Fa-f]{4}\z") Then Return SetError(1, 0, "")
+                    $sResult &= ChrW(Dec($sHex))
+                    $i += 4
+                Case Else
+                    Return SetError(1, 0, "")
+            EndSwitch
+        Else
+            $sResult &= $sChar
+        EndIf
+        $i += 1
+    WEnd
+
+    Return SetError(0, 0, $sResult)
+EndFunc   ;==>__TOTP_JsonUnescape
+
 ; #SELF TEST# ================================================================
 
 ; @extended = number of the first failed step.
@@ -855,6 +1063,75 @@ Func __TOTP_RunStoreTest($sFile)
 
     $sCode = _TOTP_Auth_GetCode($sFile, "legacyauth")
     If @error Or StringLen($sCode) <> 6 Or Not StringIsDigit($sCode) Then Return 47
+
+    ; --- URI and JSON export/import ---------------------------------------
+    ; Export preserves the full label, the stored issuer and the configuration.
+    Local $sExportURI = _TOTP_Auth_ExportURI($sFile, "equalsissuer")
+    If @error Or $sExportURI = "" Then Return 48
+
+    Local $aExport = _TOTP_ParseProvisioningURI($sExportURI)
+    If @error Or UBound($aExport) <> 9 Or $aExport[0] <> "totp" Or _
+            $aExport[1] <> "LabelPrefix:alice" Or $aExport[2] <> "A=B" Or _
+            $aExport[3] <> "alice" Or $aExport[4] <> $aSecret[0] Or _
+            $aExport[5] <> 6 Or $aExport[6] <> 30 Or $aExport[7] <> "SHA1" Then Return 49
+
+    ; A legacy record with no stored issuer falls back to the label prefix.
+    $sExportURI = _TOTP_Auth_ExportURI($sFile, "legacyauth")
+    If @error Then Return 50
+    $aExport = _TOTP_ParseProvisioningURI($sExportURI)
+    If @error Or $aExport[1] <> "Old:alice" Or $aExport[2] <> "Old" Or _
+            $aExport[3] <> "alice" Then Return 51
+
+    _TOTP_Auth_ExportURI($sFile, "missingid")
+    If @error <> $TOTP_STORE_ERR_NOT_FOUND Then Return 52
+
+    Local $sJSON = _TOTP_Auth_ExportJSON($sFile)
+    If @error Or $sJSON = "" Then Return 53
+    If Not StringInStr($sJSON, '"format": "totp-authenticator"') Or _
+            Not StringInStr($sJSON, '"id": "legacyauth"') Then Return 54
+
+    Local $sFile2 = $sFile & "_json.ini"
+    FileDelete($sFile2)
+    Local $aImported = _TOTP_Auth_ImportJSON($sFile2, $sJSON)
+    Local $iErr = @error, $iExt = @extended
+    If $iErr Or Not IsArray($aImported) Or UBound($aImported) <> 4 Or $iExt <> 0 Then Return 55
+
+    $aExport = _TOTP_Auth_GetInfo($sFile2, "equalsissuer")
+    If @error Or $aExport[0] <> "LabelPrefix:alice" Or $aExport[1] <> "A=B" Or _
+            $aExport[2] <> "alice" Then Return 56
+
+    ; Importing the same JSON again skips every existing account.
+    $aImported = _TOTP_Auth_ImportJSON($sFile2, $sJSON)
+    $iErr = @error
+    $iExt = @extended
+    If $iErr Or Not IsArray($aImported) Or UBound($aImported) <> 0 Or $iExt <> 4 Then Return 57
+
+    ; Malformed JSON and invalid entries are rejected before any write.
+    Local $vBad = _TOTP_Auth_ImportJSON($sFile2, '{"format":"totp-authenticator"}')
+    $iErr = @error
+    $iExt = @extended
+    If IsArray($vBad) Or $iErr <> $TOTP_STORE_ERR_PARAMETER Or $iExt <> 2 Then Return 58
+
+    Local $sHotpJSON = '{"format":"totp-authenticator","version":1,"accounts":[{"id":"hotp1","uri":"' & _
+            _TOTP_CreateHOTPProvisioningURI($aSecret[0], "alice", "Test", 0) & '"}]}'
+    $vBad = _TOTP_Auth_ImportJSON($sFile2, $sHotpJSON)
+    $iErr = @error
+    $iExt = @extended
+    If IsArray($vBad) Or $iErr <> $TOTP_STORE_ERR_PARAMETER Or $iExt <> 4 Then Return 59
+
+    Local $sDupJSON = '{"format":"totp-authenticator","version":1,"accounts":[{"id":"dup","uri":"' & _
+            $sEncodedURI & '"},{"id":"dup","uri":"' & $sEncodedURI & '"}]}'
+    $vBad = _TOTP_Auth_ImportJSON($sFile2, $sDupJSON)
+    $iErr = @error
+    $iExt = @extended
+    If IsArray($vBad) Or $iErr <> $TOTP_STORE_ERR_PARAMETER Or $iExt <> 3 Then Return 60
+
+    ; None of the rejected imports created a record.
+    Local $aIds2 = _TOTP_Store_List($sFile2, "A")
+    If @error Or UBound($aIds2) <> 4 Then Return 61
+
+    FileDelete($sFile2)
+    If FileExists($sFile2) Then Return 62
 
     Return 0
 EndFunc   ;==>__TOTP_RunStoreTest

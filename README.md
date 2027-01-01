@@ -2,18 +2,19 @@
 
 Time-based and HMAC-based one-time passwords (RFC 6238 / RFC 4226) in pure AutoIt: a core UDF, a DPAPI-encrypted persistence layer with a full verifier and authenticator, and a small desktop authenticator GUI.
 
-No external binaries, no add-on libraries: only Windows CryptoAPI (`Advapi32.dll` through `Crypt.au3`) and DPAPI (`crypt32.dll`).
+No external binaries, no add-on libraries: only Windows CryptoAPI (`Advapi32.dll` through `Crypt.au3`), DPAPI (`crypt32.dll`) and GDI+ for the QR preview.
 
 ## Files
 
 | File | Version | Role |
 |---|---|---|
 | `TOTP.au3` | 7.0 | Core UDF: Base32 (RFC 4648), HMAC (RFC 2104), TOTP (RFC 6238) and HOTP (RFC 4226) generation and verification, `otpauth://` URI builders and parser |
-| `TOTP_Store.au3` | 2.1 | DPAPI-encrypted records: verifier (enrollment, login, anti-replay, lockout, recovery codes) and authenticator (import, issuer-aware account info, code generation) |
-| `TOTP_Authenticator.au3` | 2.1 | Desktop authenticator GUI (uses `TOTP_Store.au3`) |
+| `TOTP_Store.au3` | 2.2 | DPAPI-encrypted records: verifier (enrollment, login, anti-replay, lockout, recovery codes) and authenticator (import, issuer-aware account info, code generation, URI/JSON export, JSON import) |
+| `TOTP_Authenticator.au3` | 2.2 | Desktop authenticator GUI: masked codes, search, shortcuts, QR preview, clipboard auto-clear, inactivity lock, JSON import/export (uses `TOTP_Store.au3` and `QRC.au3`) |
+| `QRC.au3` | 1.0.0 | Pure-AutoIt QR Code Model 2 encoder vendored from [Numeric3/QRCode](https://github.com/Numeric3/QRCode) for the QR preview (MIT) |
 | `LICENSE` | - | MIT License |
 
-Keep the three AutoIt files in the same directory: `TOTP_Store.au3` includes `TOTP.au3` by relative path.
+Keep `TOTP.au3`, `TOTP_Store.au3`, `TOTP_Authenticator.au3` and `QRC.au3` in the same directory: `TOTP_Store.au3` includes `TOTP.au3`, and `TOTP_Authenticator.au3` includes both `TOTP_Store.au3` and `QRC.au3` by relative path.
 
 Version constants: `$TOTP_VERSION`, `$TOTP_STORE_VERSION`, `$TOTP_AUTHENTICATOR_VERSION`.
 
@@ -135,13 +136,38 @@ EndIf
 Run `TOTP_Authenticator.au3` with AutoIt (or compile it). The vault is stored in
 `%APPDATA%\TOTP_Authenticator\accounts.ini`.
 
-- **Add from URI...**: paste an `otpauth://totp/` provisioning URI (masked input).
-- **Copy code**: copies the selected account's current 6-8 digit code.
+- **Add from URI...** (Ctrl+N): paste an `otpauth://totp/` provisioning URI (masked input).
+- **Copy code** (Ctrl+C): copies the selected account's current 6-8 digit code. The clipboard is cleared automatically after 30 seconds if it still contains that value.
+- **Reveal codes / Hide codes** (Ctrl+H): codes are masked as `*** ***` by default; this button toggles their display.
+- **Show QR** (Ctrl+Q): opens a modal QR preview of the selected account's provisioning URI, rendered with `QRC.au3`. The QR code contains the secret.
+- **Export URI** (Ctrl+E): copies the selected account's provisioning URI to the clipboard (same 30-second auto-clear).
+- **Import JSON...** (Ctrl+O) / **Export JSON...** (Ctrl+S): restore accounts from, or back up all accounts to, the JSON format below. Existing account IDs are skipped on import. The export contains secrets in readable form and asks for confirmation.
 - **Delete**: removes the selected account after confirmation.
-- **Refresh**: forces an immediate refresh; codes otherwise update every second.
+- **Refresh** (Ctrl+R): forces an immediate recalculation. Otherwise codes are recalculated only when their time step changes; the countdown updates every second.
+- **Search box** (Ctrl+F): filters accounts by ID, label, issuer or account name (case-insensitive).
+- **Auto-lock**: after 60 seconds without input (or without interaction while the window is inactive), cached codes are cleared, codes are hidden, the clipboard is cleared if it still holds a copied value, and sensitive actions require **Unlock**. Unlocking leaves codes masked until **Reveal codes** is clicked.
 - Columns: account ID, decoded service/account label, formatted code, seconds left.
 
+Keyboard shortcuts: `Ctrl+N` add, `Ctrl+C` copy, `Ctrl+H` reveal/hide, `Ctrl+F` search, `Ctrl+Q` QR, `Ctrl+E` export URI, `Ctrl+R` refresh, `Ctrl+O` import JSON, `Ctrl+S` export JSON.
+
 Only `otpauth://totp/` URIs are imported by the authenticator vault; HOTP URIs are rejected. The issuer is stored with each record, so an issuer that differs from the label prefix is still reported by `_TOTP_Auth_GetInfo`.
+
+### JSON export format
+
+```json
+{
+  "format": "totp-authenticator",
+  "version": 1,
+  "accounts": [
+    {
+      "id": "phone",
+      "uri": "otpauth://totp/..."
+    }
+  ]
+}
+```
+
+The file contains the account secrets inside the URIs. `_TOTP_Auth_ImportJSON` validates the format, every ID and every TOTP URI before writing anything; malformed files, duplicate IDs in the file and non-TOTP URIs are rejected. IDs already present in the vault are counted as skipped.
 
 ## API reference
 
@@ -194,6 +220,9 @@ Convention: a verifier check returns `False` with `@error = 0` when the code is 
 | `_TOTP_Auth_Import($sFile, $sId, $sURI)` | Import an `otpauth://totp/` URI into an authenticator vault (HOTP rejected) |
 | `_TOTP_Auth_GetCode($sFile, $sId)` | Current code; `@extended` = seconds left |
 | `_TOTP_Auth_GetInfo($sFile, $sId)` | Public account information (no secret), including the stored issuer |
+| `_TOTP_Auth_ExportURI($sFile, $sId)` | Rebuild the canonical `otpauth://totp/` URI (contains the secret) |
+| `_TOTP_Auth_ExportJSON($sFile)` | Export all authenticator accounts as JSON (contains secrets) |
+| `_TOTP_Auth_ImportJSON($sFile, $sJSON)` | Import accounts from JSON; returns imported IDs array, `@extended` = skipped existing IDs |
 | `_TOTP_Store_List($sFile, $sKind = "")` | List account IDs, optionally only `"V"` or `"A"` records |
 | `_TOTP_Store_Remove($sFile, $sId)` | Remove an account (caller must authorize) |
 | `_TOTP_Store_SelfTest()` | Full store/verifier/authenticator test suite |
@@ -211,6 +240,7 @@ The optional `$iNow` parameter of verifier functions is a clock override intende
 - **Recovery codes**: 10 one-time codes of 12 Base32 characters (60 bits). Each code is stored as a unique 160-bit salt and a 128-round iterated SHA-256 hash. Legacy v1.0 (unsalted) hashes are still verifiable and are removed when consumed.
 - **Comparisons**: OTP codes and hashes are compared with `_TOTP_Equals`, which does not stop at the first differing character.
 - **Concurrency**: read-modify-write operations on a vault are serialized by a mutex derived from the SHA-256 of the normalized vault path, in the session-local namespace so unrelated vaults do not block each other and another user cannot squat the name.
+- **GUI privacy**: codes are masked by default; copied codes and exported URIs are cleared from the clipboard after 30 seconds only if the clipboard still holds that value; the session auto-locks after 60 seconds of inactivity and clears cached codes; the QR preview displays the provisioning URI, which contains the secret. The JSON export is unencrypted and must be protected by the user. There is no master password in this version.
 
 ### Limitations to keep in mind
 
@@ -238,8 +268,30 @@ Coverage:
 - HOTP counter validation and forward-window verification.
 - Enrollment, confirmation, anti-replay, recovery code consumption/reuse/regeneration, legacy recovery hashes, lockout and exponential back-off, administrative unlock, tampered records, invalid clock overrides, authenticator import/info/listing/removal.
 - Issuer persistence when it differs from the label prefix, HOTP URI rejection by the authenticator vault, and legacy 6-field authenticator records.
+- URI export round trips (label, issuer, secret, configuration, legacy issuer fallback), JSON export/import, skipped existing IDs, malformed JSON, duplicate IDs and non-TOTP URIs in JSON.
 
 ## Changelog
+
+### 2.2 / 7.0
+
+**`TOTP_Store.au3` 2.2**
+- Added `_TOTP_Auth_ExportURI`, `_TOTP_Auth_ExportJSON` and `_TOTP_Auth_ImportJSON`.
+- `_TOTP_Auth_ExportURI` rebuilds the full label, stored issuer (or legacy label prefix), secret, digits, period and algorithm.
+- JSON import validates the format, IDs and TOTP URIs before writing, skips existing IDs and reports them through `@extended`.
+- Extended self-test (URI/JSON export and import, skipped IDs, malformed JSON, duplicate IDs, HOTP URI rejection).
+
+**`TOTP_Authenticator.au3` 2.2**
+- Added QR preview (Show QR) rendered with the vendored `QRC.au3`.
+- Added masked codes with Reveal/Hide, search filter and keyboard shortcuts.
+- Added clipboard auto-clear after 30 seconds and inactivity auto-lock after 60 seconds with Unlock.
+- Codes are recalculated only when their time step changes; the countdown updates every second.
+- Added Export URI and JSON import/export; clearer error message for HOTP URIs.
+- Version constant `$TOTP_AUTHENTICATOR_VERSION = "2.2.0"`.
+
+**Vendored dependency**
+- Added `QRC.au3` 1.0.0 from Numeric3/QRCode for the QR preview (MIT).
+
+**`TOTP.au3` 7.0** - unchanged in this lot.
 
 ### 2.1 / 7.0
 
