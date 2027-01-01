@@ -1,0 +1,20 @@
+# Local work files - never tracked
+# Forum/release drafts, test results and temporary files
+FORUM_POST*.md
+FORUM_POST*.txt
+RELEASE_NOTES*.md
+RELEASE_NOTES*.txt
+RELEASE_CHECKLIST*.md
+RELEASE_CHECKLIST*.txt
+DRAFT_*
+*.draft.md
+*.out
+*.err
+*.log
+*.tmp
+*.bak
+
+# Local vault files
+accounts.ini
+verifier.ini
+totp_*.ini
